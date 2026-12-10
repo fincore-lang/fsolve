@@ -6,6 +6,8 @@ import (
 )
 
 var s sat.Solver
+var sc sat.Solver
+var tr sat.ProofTrace
 
 func TestSATSolveSatisfiableAndUnsatisfiable(t *testing.T) {
 	// 1. Satisfiable: (x1 | x2) & (~x1 | x3) & (~x2 | ~x3) & (x1)
@@ -25,8 +27,15 @@ func TestSATSolveSatisfiableAndUnsatisfiable(t *testing.T) {
 	if !s.ModelVal(1) || s.ModelVal(2) || !s.ModelVal(3) {
 		t.Error("unexpected SAT model (want x1=T, x2=F, x3=T)")
 	}
+	// Independent RUP kernel MUST reject a forged empty-clause proof on a SAT formula!
+	tr.Reset()
+	empty := [0]u32{}
+	_ = tr.AddLemma(empty[:])
+	if sat.VerifyRUPProof(&s, &tr, &sc) {
+		t.Error("RUP proof kernel MUST reject forged UNSAT proof on SAT formula")
+	}
 
-	// 2. Unsatisfiable pigeonhole / contradiction: (x1 | x2) & (~x1 | x2) & (x1 | ~x2) & (~x1 | ~x2)
+	// 2. Unsatisfiable contradiction with independent Lean5-style RUP proof verification!
 	s.Reset(2)
 	u1 := [2]u32{sat.Pos(1), sat.Pos(2)}
 	u2 := [2]u32{sat.Neg(1), sat.Pos(2)}
@@ -36,7 +45,10 @@ func TestSATSolveSatisfiableAndUnsatisfiable(t *testing.T) {
 	_ = s.AddClause(u2[:])
 	_ = s.AddClause(u3[:])
 	_ = s.AddClause(u4[:])
-	if s.Solve(1000) != sat.ResUnsat {
+	if s.SolveWithProof(1000, &tr) != sat.ResUnsat {
 		t.Error("expected UNSAT refutation")
+	}
+	if !sat.VerifyRUPProof(&s, &tr, &sc) {
+		t.Error("RUP kernel failed to verify valid UNSAT proof trace")
 	}
 }

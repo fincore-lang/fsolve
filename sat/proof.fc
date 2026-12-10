@@ -1,0 +1,166 @@
+// Independent Lean5-Style RUP (Reverse Unit Propagation) UNSAT Proof Witness
+// Checker (`sat/proof.fc`).
+//
+// Zero trust in the SAT solver: takes ONLY the original CNF clauses + a ProofTrace
+// of derived RUP clauses ending in the empty clause `⊥`, and verifies every single
+// step by independent unit propagation (CNF ∧ ¬C ⊢_UP ⊥).
+package sat pure
+
+const (
+	MaxProofClauses usize = 512
+	MaxProofLits    usize = 4096
+)
+
+type ProofTrace struct {
+	Clauses     [MaxProofClauses]Clause
+	ClauseCount u32
+	Lits        [MaxProofLits]u32
+	LitCount    u32
+}
+
+func (pt *ProofTrace) Reset() {
+	pt.ClauseCount = 0
+	pt.LitCount = 0
+}
+
+func (pt *ProofTrace) AddLemma(lits const []u32) bool {
+	if usize(pt.ClauseCount) >= MaxProofClauses || usize(pt.LitCount)+len(lits) > MaxProofLits {
+		return false
+	}
+	st := pt.LitCount
+	for i := usize(0); i < len(lits); i++ {
+		pt.Lits[pt.LitCount] = lits[i]
+		pt.LitCount++
+	}
+	pt.Clauses[pt.ClauseCount] = Clause{Start: st, Len: u16(len(lits))}
+	pt.ClauseCount++
+	return true
+}
+
+// SolveWithProof runs DPLL and records a complete RUP proof trace on UNSAT.
+func (s *Solver) SolveWithProof(maxSteps u32, trace *ProofTrace) u8 {
+	trace.Reset()
+	for step := u32(0); step < maxSteps; step++ {
+		if !s.propagate() {
+			// Record the negation of the current decision literals as a valid RUP lemma!
+			var lemma [MaxVars]u32
+			var lcnt usize = 0
+			for d := u32(0); d < s.DecDepth && usize(d) < MaxVars; d++ {
+				dv := s.DecVar[d]
+				if s.Assign[dv] == ValTrue {
+					lemma[lcnt] = Neg(dv)
+				} else {
+					lemma[lcnt] = Pos(dv)
+				}
+				lcnt++
+			}
+			_ = trace.AddLemma(lemma[:lcnt])
+
+			backtracked := false
+			for b := u32(0); b < u32(MaxVars) && s.DecDepth > 0; b++ {
+				s.DecDepth--
+				lvl := s.DecDepth
+				s.undoTo(s.DecStack[lvl])
+				if !s.DecFlipped[lvl] {
+					dv := s.DecVar[lvl]
+					s.DecFlipped[lvl] = true
+					s.DecDepth++
+					_ = s.assignLit(Neg(dv))
+					backtracked = true
+					break
+				} else {
+					// Both polarities at `lvl` failed -> record the shorter clause over decisions [0..lvl)!
+					var shortLem [MaxVars]u32
+					var scnt usize = 0
+					for d := u32(0); d < lvl && usize(d) < MaxVars; d++ {
+						dv2 := s.DecVar[d]
+						if s.Assign[dv2] == ValTrue {
+							shortLem[scnt] = Neg(dv2)
+						} else {
+							shortLem[scnt] = Pos(dv2)
+						}
+						scnt++
+					}
+					_ = trace.AddLemma(shortLem[:scnt])
+				}
+			}
+			if !backtracked {
+				// Empty clause derived!
+				empty := [0]u32{}
+				_ = trace.AddLemma(empty[:])
+				return ResUnsat
+			}
+			continue
+		}
+
+		var nextVar u32 = 0
+		for v := u32(1); v <= s.NumVars && usize(v) < MaxVars; v++ {
+			if s.Assign[v] == ValUnassigned {
+				nextVar = v
+				break
+			}
+		}
+		if nextVar == 0 {
+			return ResSat
+		}
+		if usize(s.DecDepth) >= MaxVars {
+			return ResUnknown
+		}
+		lvl := s.DecDepth
+		s.DecStack[lvl] = s.TrailLen
+		s.DecVar[lvl] = nextVar
+		s.DecFlipped[lvl] = false
+		s.DecDepth++
+		_ = s.assignLit(Pos(nextVar))
+	}
+	return ResUnknown
+}
+
+// VerifyRUPProof is a tiny, independent, pure Layer-2 Total UNSAT proof kernel.
+// Returns true ONLY if every lemma in `trace` follows by Reverse Unit Propagation
+// from the original CNF in `orig`, culminating in a verified empty clause `⊥`!
+func VerifyRUPProof(orig const *Solver, trace const *ProofTrace, scratch *Solver) bool {
+	if trace.ClauseCount == 0 {
+		return false
+	}
+	// Copy ONLY original clauses into clean scratch solver
+	scratch.Reset(orig.NumVars)
+	for ci := u32(0); ci < orig.ClauseCount; ci++ {
+		cl := orig.Clauses[ci]
+		_ = scratch.AddClause(orig.Lits[cl.Start : cl.Start+u32(cl.Len)])
+	}
+
+	derivedEmpty := false
+	for pi := u32(0); pi < trace.ClauseCount; pi++ {
+		pcl := trace.Clauses[pi]
+		// Reset assignments for RUP check: assume ¬C (negation of every literal in pcl)
+		for v := usize(0); v < MaxVars; v++ {
+			scratch.Assign[v] = ValUnassigned
+		}
+		scratch.TrailLen = 0
+
+		conflict := false
+		for k := u32(0); k < u32(pcl.Len); k++ {
+			lit := trace.Lits[pcl.Start+k]
+			if !scratch.assignLit(LitNot(lit)) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			// Must reach conflict via unit propagation alone!
+			if scratch.propagate() {
+				return false // INVALID PROOF STEP!
+			}
+		}
+		if pcl.Len == 0 {
+			derivedEmpty = true
+			break
+		}
+		// Verified RUP lemma -> append to trusted clause database
+		if !scratch.AddClause(trace.Lits[pcl.Start : pcl.Start+u32(pcl.Len)]) {
+			return false
+		}
+	}
+	return derivedEmpty
+}

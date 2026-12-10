@@ -7,6 +7,7 @@ import (
 )
 
 var s sat.Solver
+var bmc bv.BMCCtx
 
 func TestBitvectorSATRefutationProofs(t *testing.T) {
 	if !bv.ProveXorSelfIsZero(&s, 32) {
@@ -17,5 +18,34 @@ func TestBitvectorSATRefutationProofs(t *testing.T) {
 	}
 	if !bv.ProveCmpZeroEquivTestZF(&s, 32) {
 		t.Error("SAT refutation failed to prove cmp $0, r <=> test r, r")
+	}
+}
+
+func TestBitvectorBMCProvesAddCommAndFindsOverflowCounterexample(t *testing.T) {
+	// 1. Formally prove 4-bit ripple-carry commutativity: a + b == b + a (with RUP kernel verification!)
+	bmc.Reset()
+	a := bmc.NewVar(4)
+	b := bmc.NewVar(4)
+	ab := bmc.Add(a, b)
+	ba := bmc.Add(b, a)
+	eq := bmc.Eq(ab, ba)
+	r1 := bmc.CheckProperty(eq, a, b, 20000)
+	if !r1.Proven || !r1.ProofVerified {
+		t.Error("BMC failed to prove and RUP-verify a + b == b + a")
+	}
+
+	// 2. Buggy property: unsigned (a + b) >= a -> MUST find a concrete overflow counterexample!
+	bmc.Reset()
+	a2 := bmc.NewVar(4)
+	b2 := bmc.NewVar(4)
+	sum2 := bmc.Add(a2, b2)
+	ge := bmc.UGe(sum2, a2)
+	r2 := bmc.CheckProperty(ge, a2, b2, 20000)
+	if !r2.HasCounterex {
+		t.Error("BMC failed to find concrete unsigned overflow counterexample for (a + b) >= a")
+	}
+	// Verify the extracted counterexample actually overflows 4-bit unsigned addition!
+	if ((r2.CounterA + r2.CounterB) & 15) >= r2.CounterA {
+		t.Error("extracted BMC counterexample is invalid")
 	}
 }

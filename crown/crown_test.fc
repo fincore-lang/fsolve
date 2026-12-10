@@ -17,3 +17,23 @@ func TestGammaCrownFloatBoundsAndReLU(t *testing.T) {
 		t.Error("expected ReLU(2x-1) proven finite in [0.0, 5.0]")
 	}
 }
+
+func TestAlphaBetaCrownCorrelationAndBranchAndBound(t *testing.T) {
+	// 1. Exact input correlation: x in [-5, 5], LinSub(x, x) == [0.0, 0.0] (naive interval gives [-10, 10]!)
+	lx := crown.LinInput(-5.0, 5.0)
+	zero := crown.Concretize(crown.LinSub(lx, lx))
+	if !zero.Finite || zero.Lo != 0.0 || zero.Hi != 0.0 {
+		t.Error("alpha-CROWN linear relaxation failed to preserve exact x - x == 0 correlation")
+	}
+
+	// 2. β-CROWN Branch-and-Bound proves ReLU(2*x) - x >= 0.0 for all x in [-4.0, 4.0]!
+	//    (For x <= 0: 0 - x = -x >= 0; for x >= 0: 2x - x = x >= 0. Naive intervals fail with [-4, 12]!)
+	if !crown.VerifyReluResidualLowerBaB(2.0, 0.0, -1.0, 0.0, -4.0, 4.0, 0.0, 8) {
+		t.Error("beta-CROWN BaB failed to prove ReLU(2*x) - x >= 0.0 on [-4, 4]")
+	}
+
+	// 3. False lower bound MUST NOT be proven: ReLU(2*x) - x >= 1.0 fails at x = 0!
+	if crown.VerifyReluResidualLowerBaB(2.0, 0.0, -1.0, 0.0, -4.0, 4.0, 1.0, 8) {
+		t.Error("beta-CROWN BaB MUST reject false bound ReLU(2*x) - x >= 1.0")
+	}
+}

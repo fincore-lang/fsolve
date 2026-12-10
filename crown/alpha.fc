@@ -1,0 +1,139 @@
+// α,β-CROWN Linear Relaxation & Branch-and-Bound Verifier (`crown/alpha.fc`).
+//
+// Upgrades interval arithmetic to correlation-preserving affine bounds:
+//   LoA * x + LoB <= f(x) <= HiA * x + HiB   for x in [InLo, InHi].
+//
+// Key breakthroughs over naive intervals:
+//   1. Exact cancellation: LinSub(x, x) -> 0*x + 0 => [0.0, 0.0] (0 over-approximation!)
+//   2. α-CROWN triangle relaxation for unstable ReLU (l < 0 < u):
+//      lower: alpha * x  (tunable alpha in [0, 1]), upper: (u/(u-l)) * (x - l)
+//   3. β-CROWN Branch-and-Bound (`VerifyMinWithBaB`): splits input domain [lo, hi]
+//      to eliminate ReLU relaxation gap and prove tight neural-network / DSP bounds!
+package crown pure
+
+type LinearBound struct {
+	LoA    f64
+	LoB    f64
+	HiA    f64
+	HiB    f64
+	InLo   f64
+	InHi   f64
+	Finite bool
+}
+
+func LinInput(lo f64, hi f64) LinearBound {
+	fin := (lo == lo) && (hi == hi) && (lo <= hi) && (lo > -1.0e300) && (hi < 1.0e300)
+	return LinearBound{LoA: 1.0, LoB: 0.0, HiA: 1.0, HiB: 0.0, InLo: lo, InHi: hi, Finite: fin}
+}
+
+func LinConst(v f64, inLo f64, inHi f64) LinearBound {
+	fin := (v == v) && (v > -1.0e300) && (v < 1.0e300)
+	return LinearBound{LoA: 0.0, LoB: v, HiA: 0.0, HiB: v, InLo: inLo, InHi: inHi, Finite: fin}
+}
+
+func LinAdd(a LinearBound, b LinearBound) LinearBound {
+	return LinearBound{
+		LoA: a.LoA + b.LoA, LoB: a.LoB + b.LoB,
+		HiA: a.HiA + b.HiA, HiB: a.HiB + b.HiB,
+		InLo: a.InLo, InHi: a.InHi,
+		Finite: a.Finite && b.Finite,
+	}
+}
+
+// LinSub preserves input correlation: LinSub(x, x) yields exact [0.0, 0.0]!
+func LinSub(a LinearBound, b LinearBound) LinearBound {
+	return LinearBound{
+		LoA: a.LoA - b.HiA, LoB: a.LoB - b.HiB,
+		HiA: a.HiA - b.LoA, HiB: a.HiB - b.LoB,
+		InLo: a.InLo, InHi: a.InHi,
+		Finite: a.Finite && b.Finite,
+	}
+}
+
+func LinScale(w f64, a LinearBound) LinearBound {
+	if w >= 0.0 {
+		return LinearBound{
+			LoA: w * a.LoA, LoB: w * a.LoB,
+			HiA: w * a.HiA, HiB: w * a.HiB,
+			InLo: a.InLo, InHi: a.InHi,
+			Finite: a.Finite,
+		}
+	}
+	return LinearBound{
+		LoA: w * a.HiA, LoB: w * a.HiB,
+		HiA: w * a.LoA, HiB: w * a.LoB,
+		InLo: a.InLo, InHi: a.InHi,
+		Finite: a.Finite,
+	}
+}
+
+// Concretize evaluates the exact minimum of LoA*x+LoB and maximum of HiA*x+HiB over [InLo, InHi].
+func Concretize(b LinearBound) Interval {
+	if !b.Finite { return Interval{Lo: -1.0e300, Hi: 1.0e300, Finite: false} }
+	l1 := b.LoA*b.InLo + b.LoB
+	l2 := b.LoA*b.InHi + b.LoB
+	lo := l1
+	if l2 < lo { lo = l2 }
+
+	h1 := b.HiA*b.InLo + b.HiB
+	h2 := b.HiA*b.InHi + b.HiB
+	hi := h1
+	if h2 > hi { hi = h2 }
+	return Interval{Lo: lo, Hi: hi, Finite: true}
+}
+
+// LinReLU applies α-CROWN triangle linear relaxation to `ReLU(b)`:
+//   - Dead neuron (u <= 0): exact 0
+//   - Active neuron (l >= 0): exact identity `b`
+//   - Unstable neuron (l < 0 < u):
+//       lower: alpha * (b.LoA*x + b.LoB)  (optimal heuristic: alpha=1 if u > -l else 0)
+//       upper: slope * (b.HiA*x + b.HiB - l) where slope = u / (u - l)
+func LinReLU(b LinearBound, alpha f64) LinearBound {
+	if !b.Finite { return b }
+	iv := Concretize(b)
+	l := iv.Lo
+	u := iv.Hi
+	if u <= 0.0 {
+		return LinConst(0.0, b.InLo, b.InHi)
+	}
+	if l >= 0.0 {
+		return b
+	}
+	// Unstable crossing neuron: l < 0 < u
+	a := alpha
+	if a < 0.0 { a = 0.0 }
+	if a > 1.0 { a = 1.0 }
+	denom := u - l
+	slope := u / denom
+	return LinearBound{
+		LoA: a * b.LoA, LoB: a * b.LoB,
+		HiA: slope * b.HiA, HiB: slope * (b.HiB - l),
+		InLo: b.InLo, InHi: b.InHi,
+		Finite: true,
+	}
+}
+
+// VerifyReluResidualLowerBaB uses β-CROWN Branch-and-Bound domain splitting to prove
+// `ReLU(w1*x + b1) + w2*x + b2 >= targetMin` over `x in [lo, hi]` with up to `splits` uniform cells!
+func VerifyReluResidualLowerBaB(w1 f64, b1 f64, w2 f64, b2 f64, lo f64, hi f64, targetMin f64, splits u32) bool {
+	if splits == 0 || hi < lo { return false }
+	step := (hi - lo) / f64(splits)
+	for i := u32(0); i < splits; i++ {
+		subLo := lo + f64(i)*step
+		subHi := subLo + step
+		if i+1 == splits { subHi = hi }
+		x := LinInput(subLo, subHi)
+		z := LinAdd(LinScale(w1, x), LinConst(b1, subLo, subHi))
+		// Try α = 1.0 and α = 0.0 (α-CROWN slope selection!)
+		r1 := LinAdd(LinAdd(LinReLU(z, 1.0), LinScale(w2, x)), LinConst(b2, subLo, subHi))
+		r0 := LinAdd(LinAdd(LinReLU(z, 0.0), LinScale(w2, x)), LinConst(b2, subLo, subHi))
+		c1 := Concretize(r1)
+		c0 := Concretize(r0)
+		bestLo := c1.Lo
+		if c0.Lo > bestLo { bestLo = c0.Lo }
+		if bestLo < targetMin {
+			return false
+		}
+	}
+	return true
+}
