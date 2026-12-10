@@ -1,0 +1,21 @@
+package bv_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fsolve/sat"
+	"github.com/fincore-lang/fsolve/bv"
+)
+
+var s sat.Solver
+
+func TestBitvectorSATRefutationProofs(t *testing.T) {
+	if !bv.ProveXorSelfIsZero(&s, 32) {
+		t.Error("SAT refutation failed to prove (x ^ x) == 0 for all 32-bit x")
+	}
+	if !bv.ProveAndSelfEquivSelf(&s, 32) {
+		t.Error("SAT refutation failed to prove (x & x) == x for all 32-bit x")
+	}
+	if !bv.ProveCmpZeroEquivTestZF(&s, 32) {
+		t.Error("SAT refutation failed to prove cmp $0, r <=> test r, r")
+	}
+}

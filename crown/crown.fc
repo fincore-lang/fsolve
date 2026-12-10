@@ -1,0 +1,114 @@
+// Package crown implements gamma-CROWN-inspired floating-point interval &
+// monotonic/affine bound propagation (FiniteFloat, ReLU, Clamp, Affine layers).
+package crown pure
+
+type Interval struct {
+	Lo     f64
+	Hi     f64
+	Finite bool
+}
+
+func Const(v f64) Interval {
+	fin := (v == v) && (v > -1.0e308) && (v < 1.0e308)
+	return Interval{Lo: v, Hi: v, Finite: fin}
+}
+
+func Range(lo f64, hi f64) Interval {
+	fin := (lo == lo) && (hi == hi) && (lo > -1.0e308) && (hi < 1.0e308) && (lo <= hi)
+	return Interval{Lo: lo, Hi: hi, Finite: fin}
+}
+
+func Meet(a Interval, b Interval) Interval {
+	lo := a.Lo
+	if b.Lo > lo { lo = b.Lo }
+	hi := a.Hi
+	if b.Hi < hi { hi = b.Hi }
+	return Interval{Lo: lo, Hi: hi, Finite: a.Finite || b.Finite}
+}
+
+func Add(a Interval, b Interval) Interval {
+	return Interval{Lo: a.Lo + b.Lo, Hi: a.Hi + b.Hi, Finite: a.Finite && b.Finite}
+}
+
+func Sub(a Interval, b Interval) Interval {
+	return Interval{Lo: a.Lo - b.Hi, Hi: a.Hi - b.Lo, Finite: a.Finite && b.Finite}
+}
+
+func Neg(a Interval) Interval {
+	return Interval{Lo: -a.Hi, Hi: -a.Lo, Finite: a.Finite}
+}
+
+func Mul(a Interval, b Interval) Interval {
+	p1 := a.Lo * b.Lo
+	p2 := a.Lo * b.Hi
+	p3 := a.Hi * b.Lo
+	p4 := a.Hi * b.Hi
+	lo := p1
+	if p2 < lo { lo = p2 }
+	if p3 < lo { lo = p3 }
+	if p4 < lo { lo = p4 }
+	hi := p1
+	if p2 > hi { hi = p2 }
+	if p3 > hi { hi = p3 }
+	if p4 > hi { hi = p4 }
+	return Interval{Lo: lo, Hi: hi, Finite: a.Finite && b.Finite}
+}
+
+func Max(a Interval, b Interval) Interval {
+	lo := a.Lo
+	if b.Lo > lo { lo = b.Lo }
+	hi := a.Hi
+	if b.Hi > hi { hi = b.Hi }
+	return Interval{Lo: lo, Hi: hi, Finite: a.Finite && b.Finite}
+}
+
+func Min(a Interval, b Interval) Interval {
+	lo := a.Lo
+	if b.Lo < lo { lo = b.Lo }
+	hi := a.Hi
+	if b.Hi < hi { hi = b.Hi }
+	return Interval{Lo: lo, Hi: hi, Finite: a.Finite && b.Finite}
+}
+
+// ReLU(x) = max(0.0, x): monotonic non-negative activation bound!
+func ReLU(x Interval) Interval {
+	return Max(x, Const(0.0))
+}
+
+// Clamp(x, lo, hi) = min(max(x, lo), hi)
+func Clamp(x Interval, lo Interval, hi Interval) Interval {
+	return Min(Max(x, lo), hi)
+}
+
+// Affine computes sound bounds for y = w*x + b (single-neuron linear layer).
+func Affine(w f64, x Interval, b f64) Interval {
+	return Add(Mul(Const(w), x), Const(b))
+}
+
+func ProveGE(a Interval, b Interval) (bool, bool) {
+	if !a.Finite || !b.Finite { return false, false }
+	if a.Lo >= b.Hi { return true, false }
+	if a.Hi < b.Lo { return false, true }
+	return false, false
+}
+
+func ProveLE(a Interval, b Interval) (bool, bool) {
+	if !a.Finite || !b.Finite { return false, false }
+	if a.Hi <= b.Lo { return true, false }
+	if a.Lo > b.Hi { return false, true }
+	return false, false
+}
+
+func ProveLT(a Interval, b Interval) (bool, bool) {
+	if !a.Finite || !b.Finite { return false, false }
+	if a.Hi < b.Lo { return true, false }
+	if a.Lo >= b.Hi { return false, true }
+	return false, false
+}
+
+func ProveGT(a Interval, b Interval) (bool, bool) {
+	if !a.Finite || !b.Finite { return false, false }
+	if a.Lo > b.Hi { return true, false }
+	if a.Hi <= b.Lo { return false, true }
+	return false, false
+}

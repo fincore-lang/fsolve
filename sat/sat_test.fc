@@ -1,0 +1,42 @@
+package sat_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fsolve/sat"
+)
+
+var s sat.Solver
+
+func TestSATSolveSatisfiableAndUnsatisfiable(t *testing.T) {
+	// 1. Satisfiable: (x1 | x2) & (~x1 | x3) & (~x2 | ~x3) & (x1)
+	// => x1=T, x3=T, x2=F
+	s.Reset(3)
+	c1 := [2]u32{sat.Pos(1), sat.Pos(2)}
+	c2 := [2]u32{sat.Neg(1), sat.Pos(3)}
+	c3 := [2]u32{sat.Neg(2), sat.Neg(3)}
+	c4 := [1]u32{sat.Pos(1)}
+	_ = s.AddClause(c1[:])
+	_ = s.AddClause(c2[:])
+	_ = s.AddClause(c3[:])
+	_ = s.AddClause(c4[:])
+	if s.Solve(1000) != sat.ResSat {
+		t.Error("expected SAT")
+	}
+	if !s.ModelVal(1) || s.ModelVal(2) || !s.ModelVal(3) {
+		t.Error("unexpected SAT model (want x1=T, x2=F, x3=T)")
+	}
+
+	// 2. Unsatisfiable pigeonhole / contradiction: (x1 | x2) & (~x1 | x2) & (x1 | ~x2) & (~x1 | ~x2)
+	s.Reset(2)
+	u1 := [2]u32{sat.Pos(1), sat.Pos(2)}
+	u2 := [2]u32{sat.Neg(1), sat.Pos(2)}
+	u3 := [2]u32{sat.Pos(1), sat.Neg(2)}
+	u4 := [2]u32{sat.Neg(1), sat.Neg(2)}
+	_ = s.AddClause(u1[:])
+	_ = s.AddClause(u2[:])
+	_ = s.AddClause(u3[:])
+	_ = s.AddClause(u4[:])
+	if s.Solve(1000) != sat.ResUnsat {
+		t.Error("expected UNSAT refutation")
+	}
+}

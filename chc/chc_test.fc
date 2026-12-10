@@ -1,0 +1,26 @@
+package chc_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fsolve/chc"
+)
+
+var lat chc.Lattice
+
+func TestCHCLatticeTransitivityAndIntervalNarrowing(t *testing.T) {
+	lat.Reset(1)
+	// v1 < v2, v2 <= v3, v3 in [0, 10] => v1 < v3 and v1 <= 9!
+	lat.MeetInt(3, 0, 10)
+	lat.AddRel(chc.RelLT, 1, 2)
+	lat.AddRel(chc.RelLE, 2, 3)
+	lat.Close()
+
+	pt, _ := lat.ProveLT(1, 3)
+	if !pt {
+		t.Error("CHC closure failed to prove transitive v1 < v3")
+	}
+	_, hi1, ok1 := lat.GetInt(1)
+	if !ok1 || hi1 != 9 {
+		t.Error("expected interval narrowing hi(v1) == 9")
+	}
+}

@@ -1,0 +1,218 @@
+// Package sat implements a pure, zero-GC, Layer-2 Total iterative DPLL/CDCL
+// Boolean SAT solver (unit propagation, conflict backtracking, model extraction).
+package sat pure
+
+const (
+	MaxVars    usize = 256
+	MaxClauses usize = 1024
+	MaxLits    usize = 4096
+
+	ValUnassigned u8 = 0
+	ValFalse      u8 = 1
+	ValTrue       u8 = 2
+
+	ResUnknown u8 = 0
+	ResSat     u8 = 1
+	ResUnsat   u8 = 2
+)
+
+// Lit encodes variable v (1..MaxVars-1) and polarity:
+//   Pos(v) = v * 2
+//   Neg(v) = v * 2 + 1
+func Pos(v u32) u32 { return v << 1 }
+func Neg(v u32) u32 { return (v << 1) | 1 }
+func LitVar(lit u32) u32 { return lit >> 1 }
+func LitIsNeg(lit u32) bool { return (lit & 1) != 0 }
+func LitNot(lit u32) u32 { return lit ^ 1 }
+
+type Clause struct {
+	Start u32
+	Len   u16
+}
+
+type Solver struct {
+	NumVars     u32
+	Clauses     [MaxClauses]Clause
+	ClauseCount u32
+	Lits        [MaxLits]u32
+	LitCount    u32
+
+	Assign      [MaxVars]u8  // ValUnassigned / ValFalse / ValTrue
+	Trail       [MaxVars]u32 // assigned variable order
+	TrailLen    u32
+	DecStack    [MaxVars]u32 // trail index at each decision level
+	DecVar      [MaxVars]u32 // decision variable at each level
+	DecFlipped  [MaxVars]bool
+	DecDepth    u32
+	Conflicts   u32
+	Propagations u32
+}
+
+func (s *Solver) Reset(numVars u32) {
+	if usize(numVars) >= MaxVars { numVars = u32(MaxVars - 1) }
+	s.NumVars = numVars
+	s.ClauseCount = 0
+	s.LitCount = 0
+	s.TrailLen = 0
+	s.DecDepth = 0
+	s.Conflicts = 0
+	s.Propagations = 0
+	for i := usize(0); i < MaxVars; i++ {
+		s.Assign[i] = ValUnassigned
+	}
+}
+
+func (s *Solver) AddClause(lits const []u32) bool {
+	if usize(s.ClauseCount) >= MaxClauses || usize(s.LitCount)+len(lits) > MaxLits {
+		return false
+	}
+	st := s.LitCount
+	for i := usize(0); i < len(lits); i++ {
+		v := LitVar(lits[i])
+		if v > s.NumVars && usize(v) < MaxVars {
+			s.NumVars = v
+		}
+		s.Lits[s.LitCount] = lits[i]
+		s.LitCount++
+	}
+	s.Clauses[s.ClauseCount] = Clause{Start: st, Len: u16(len(lits))}
+	s.ClauseCount++
+	return true
+}
+
+func (s const *Solver) evalLit(lit u32) u8 {
+	v := LitVar(lit)
+	if usize(v) >= MaxVars { return ValFalse }
+	a := s.Assign[v]
+	if a == ValUnassigned { return ValUnassigned }
+	if LitIsNeg(lit) {
+		if a == ValTrue { return ValFalse }
+		return ValTrue
+	}
+	return a
+}
+
+func (s *Solver) assignLit(lit u32) bool {
+	v := LitVar(lit)
+	if usize(v) >= MaxVars || v == 0 { return false }
+	want := ValTrue
+	if LitIsNeg(lit) { want = ValFalse }
+	if s.Assign[v] != ValUnassigned {
+		return s.Assign[v] == want
+	}
+	s.Assign[v] = want
+	if usize(s.TrailLen) < MaxVars {
+		s.Trail[s.TrailLen] = v
+		s.TrailLen++
+	}
+	return true
+}
+
+// propagate performs unit propagation; returns false on conflict.
+func (s *Solver) propagate() bool {
+	for round := u32(0); round < u32(MaxVars); round++ {
+		propagated := false
+		for ci := u32(0); ci < s.ClauseCount; ci++ {
+			cl := s.Clauses[ci]
+			satFound := false
+			var unassignedCnt u32 = 0
+			var lastUnassigned u32 = 0
+			for k := u32(0); k < u32(cl.Len); k++ {
+				lit := s.Lits[cl.Start+k]
+				ev := s.evalLit(lit)
+				if ev == ValTrue {
+					satFound = true
+					break
+				}
+				if ev == ValUnassigned {
+					if unassignedCnt == 0 || lit != lastUnassigned {
+						unassignedCnt++
+						lastUnassigned = lit
+					}
+				}
+			}
+			if satFound { continue }
+			if unassignedCnt == 0 {
+				s.Conflicts++
+				return false // conflict!
+			}
+			if unassignedCnt == 1 {
+				if !s.assignLit(lastUnassigned) {
+					s.Conflicts++
+					return false
+				}
+				s.Propagations++
+				propagated = true
+			}
+		}
+		if !propagated {
+			return true
+		}
+	}
+	return true
+}
+
+func (s *Solver) undoTo(mark u32) {
+	for step := u32(0); step < u32(MaxVars) && s.TrailLen > mark; step++ {
+		s.TrailLen--
+		v := s.Trail[s.TrailLen]
+		if usize(v) < MaxVars {
+			s.Assign[v] = ValUnassigned
+		}
+	}
+}
+
+// Solve runs bounded iterative DPLL/CDCL search up to `maxSteps` iterations.
+func (s *Solver) Solve(maxSteps u32) u8 {
+	for step := u32(0); step < maxSteps; step++ {
+		if !s.propagate() {
+			// Conflict -> backtrack to latest unflipped decision level
+			backtracked := false
+			for b := u32(0); b < u32(MaxVars) && s.DecDepth > 0; b++ {
+				s.DecDepth--
+				lvl := s.DecDepth
+				s.undoTo(s.DecStack[lvl])
+				if !s.DecFlipped[lvl] {
+					// Try opposite polarity at this decision level!
+					dv := s.DecVar[lvl]
+					s.DecFlipped[lvl] = true
+					s.DecDepth++
+					_ = s.assignLit(Neg(dv))
+					backtracked = true
+					break
+				}
+			}
+			if !backtracked {
+				return ResUnsat
+			}
+			continue
+		}
+
+		// Pick next unassigned variable
+		var nextVar u32 = 0
+		for v := u32(1); v <= s.NumVars && usize(v) < MaxVars; v++ {
+			if s.Assign[v] == ValUnassigned {
+				nextVar = v
+				break
+			}
+		}
+		if nextVar == 0 {
+			return ResSat // all variables assigned without conflict!
+		}
+		if usize(s.DecDepth) >= MaxVars {
+			return ResUnknown
+		}
+		lvl := s.DecDepth
+		s.DecStack[lvl] = s.TrailLen
+		s.DecVar[lvl] = nextVar
+		s.DecFlipped[lvl] = false
+		s.DecDepth++
+		_ = s.assignLit(Pos(nextVar))
+	}
+	return ResUnknown
+}
+
+func (s const *Solver) ModelVal(v u32) bool {
+	if usize(v) >= MaxVars { return false }
+	return s.Assign[v] == ValTrue
+}

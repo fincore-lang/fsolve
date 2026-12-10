@@ -1,0 +1,160 @@
+// Package chc implements a reusable Flix-Style Lattice Datalog & Constrained Horn
+// Clause (CHC) relational solver over signed/unsigned integer intervals + order facts.
+package chc pure
+
+const (
+	InfMin i64 = -1152921504606846976 // -(1 << 60), overflow-safe for add/sub
+	InfMax i64 = 1152921504606846976  // +(1 << 60)
+
+	RelLT u8 = 1 // a < b
+	RelLE u8 = 2 // a <= b
+	RelEQ u8 = 3 // a == b
+
+	MaxKeys usize = 512
+	MaxRels usize = 128
+)
+
+type RelFact struct {
+	Kind u8
+	A    u32
+	B    u32
+}
+
+type Lattice struct {
+	HasInt   [MaxKeys]bool
+	Lo       [MaxKeys]i64
+	Hi       [MaxKeys]i64
+	Rels     [MaxRels]RelFact
+	RelCount usize
+	KeyBase  u32
+}
+
+func (l *Lattice) Reset(keyBase u32) {
+	l.KeyBase = keyBase
+	l.RelCount = 0
+	for i := usize(0); i < MaxKeys; i++ {
+		l.HasInt[i] = false
+		l.Lo[i] = InfMin
+		l.Hi[i] = InfMax
+	}
+}
+
+func (l const *Lattice) keyOf(id u32) (usize, bool) {
+	if id == 0 || id < l.KeyBase { return 0, false }
+	k := usize(id - l.KeyBase)
+	if k >= MaxKeys { return 0, false }
+	return k, true
+}
+
+func (l *Lattice) MeetInt(id u32, lo i64, hi i64) {
+	k, ok := l.keyOf(id)
+	if !ok { return }
+	if !l.HasInt[k] {
+		l.HasInt[k] = true
+		l.Lo[k] = lo
+		l.Hi[k] = hi
+		return
+	}
+	if lo > l.Lo[k] { l.Lo[k] = lo }
+	if hi < l.Hi[k] { l.Hi[k] = hi }
+}
+
+func (l const *Lattice) GetInt(id u32) (i64, i64, bool) {
+	k, ok := l.keyOf(id)
+	if !ok || !l.HasInt[k] { return InfMin, InfMax, false }
+	return l.Lo[k], l.Hi[k], true
+}
+
+func (l *Lattice) AddRel(kind u8, a u32, b u32) {
+	if a == 0 || b == 0 { return }
+	for i := usize(0); i < l.RelCount; i++ {
+		if l.Rels[i].Kind == kind && l.Rels[i].A == a && l.Rels[i].B == b {
+			return
+		}
+	}
+	if l.RelCount < MaxRels {
+		l.Rels[l.RelCount] = RelFact{Kind: kind, A: a, B: b}
+		l.RelCount++
+	}
+}
+
+func (l const *Lattice) HasRel(kind u8, a u32, b u32) bool {
+	for i := usize(0); i < l.RelCount; i++ {
+		if l.Rels[i].Kind == kind && l.Rels[i].A == a && l.Rels[i].B == b {
+			return true
+		}
+	}
+	return false
+}
+
+// Close computes the bounded monotone CHC / Flix lattice fixed point:
+//   1. Transitivity: r1(X,Y) & r2(Y,Z) => r3(X,Z)
+//   2. Order -> Interval narrowing: LT/LE/EQ tighten [Lo, Hi]
+func (l *Lattice) Close() {
+	for round := u32(0); round < 8; round++ {
+		prev := l.RelCount
+		for i := usize(0); i < l.RelCount; i++ {
+			r1 := l.Rels[i]
+			ka, oka := l.keyOf(r1.A)
+			kb, okb := l.keyOf(r1.B)
+			if oka && okb {
+				if r1.Kind == RelLT {
+					if l.HasInt[ka] && l.Lo[ka]+1 > l.Lo[kb] { l.MeetInt(r1.B, l.Lo[ka]+1, InfMax) }
+					if l.HasInt[kb] && l.Hi[kb]-1 < l.Hi[ka] { l.MeetInt(r1.A, InfMin, l.Hi[kb]-1) }
+				} else if r1.Kind == RelLE {
+					if l.HasInt[ka] && l.Lo[ka] > l.Lo[kb] { l.MeetInt(r1.B, l.Lo[ka], InfMax) }
+					if l.HasInt[kb] && l.Hi[kb] < l.Hi[ka] { l.MeetInt(r1.A, InfMin, l.Hi[kb]) }
+				} else if r1.Kind == RelEQ {
+					if l.HasInt[ka] { l.MeetInt(r1.B, l.Lo[ka], l.Hi[ka]) }
+					if l.HasInt[kb] { l.MeetInt(r1.A, l.Lo[kb], l.Hi[kb]) }
+				}
+			}
+			for j := usize(0); j < l.RelCount; j++ {
+				r2 := l.Rels[j]
+				if r1.B == r2.A && r1.A != r2.B {
+					if r1.Kind == RelLT || r2.Kind == RelLT {
+						l.AddRel(RelLT, r1.A, r2.B)
+					} else if r1.Kind == RelEQ && r2.Kind == RelEQ {
+						l.AddRel(RelEQ, r1.A, r2.B)
+					} else {
+						l.AddRel(RelLE, r1.A, r2.B)
+					}
+				}
+			}
+		}
+		if l.RelCount == prev { break }
+	}
+}
+
+func (l const *Lattice) ProveLT(a u32, b u32) (bool, bool) {
+	if l.HasRel(RelLT, a, b) { return true, false }
+	la, ha, oka := l.GetInt(a)
+	lb, hb, okb := l.GetInt(b)
+	if oka && okb {
+		if ha < lb { return true, false }
+		if la >= hb { return false, true }
+	}
+	return false, false
+}
+
+func (l const *Lattice) ProveLE(a u32, b u32) (bool, bool) {
+	if l.HasRel(RelLE, a, b) || l.HasRel(RelLT, a, b) || l.HasRel(RelEQ, a, b) { return true, false }
+	la, ha, oka := l.GetInt(a)
+	lb, hb, okb := l.GetInt(b)
+	if oka && okb {
+		if ha <= lb { return true, false }
+		if la > hb { return false, true }
+	}
+	return false, false
+}
+
+func (l const *Lattice) ProveNE(a u32, b u32) (bool, bool) {
+	if l.HasRel(RelLT, a, b) || l.HasRel(RelLT, b, a) { return true, false }
+	la, ha, oka := l.GetInt(a)
+	lb, hb, okb := l.GetInt(b)
+	if oka && okb {
+		if ha < lb || la > hb { return true, false }
+		if la == ha && lb == hb && la == lb { return false, true }
+	}
+	return false, false
+}

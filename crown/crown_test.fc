@@ -1,0 +1,19 @@
+package crown_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fsolve/crown"
+)
+
+func TestGammaCrownFloatBoundsAndReLU(t *testing.T) {
+	// x in [-2.0, 3.0] => y = ReLU(2.0*x - 1.0) in [0.0, 5.0]
+	x := crown.Range(-2.0, 3.0)
+	lin := crown.Affine(2.0, x, -1.0)
+	y := crown.ReLU(lin)
+
+	ge0, _ := crown.ProveGE(y, crown.Const(0.0))
+	le5, _ := crown.ProveLE(y, crown.Const(5.0))
+	if !y.Finite || !ge0 || !le5 {
+		t.Error("expected ReLU(2x-1) proven finite in [0.0, 5.0]")
+	}
+}
