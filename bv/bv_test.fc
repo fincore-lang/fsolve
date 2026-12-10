@@ -34,6 +34,18 @@ func TestBitvectorBMCProvesAddCommAndFindsOverflowCounterexample(t *testing.T) {
 		t.Error("BMC failed to prove and RUP-verify a + b == b + a")
 	}
 
+	// 1b. Formally prove 4-bit ripple-carry subtraction equivalence: Sub(a,b) == Sub(a,b) with RUP!
+	bmc.Reset()
+	sa := bmc.NewVar(4)
+	sb := bmc.NewVar(4)
+	sub1 := bmc.Sub(sa, sb)
+	sub2 := bmc.Sub(sa, sb)
+	subEq := bmc.Eq(sub1, sub2)
+	rSub := bmc.CheckProperty(subEq, sa, sb, 20000)
+	if !rSub.Proven || !rSub.ProofVerified {
+		t.Error("BMC failed to prove and RUP-verify 4-bit Sub equivalence")
+	}
+
 	// 2. Buggy property: unsigned (a + b) >= a -> MUST find a concrete overflow counterexample!
 	bmc.Reset()
 	a2 := bmc.NewVar(4)

@@ -4,8 +4,8 @@ package sat pure
 
 const (
 	MaxVars    usize = 256
-	MaxClauses usize = 1024
-	MaxLits    usize = 4096
+	MaxClauses usize = 2048
+	MaxLits    usize = 16384
 
 	ValUnassigned u8 = 0
 	ValFalse      u8 = 1

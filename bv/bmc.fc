@@ -143,11 +143,29 @@ func (c *BMCCtx) Add(a BV, b BV) BV {
 	return r
 }
 
-// Sub computes `a - b` as `a + (~b) + 1`.
+// Sub computes `a - b` in a single ripple-carry adder (`a + ~b + cin=1`).
 func (c *BMCCtx) Sub(a BV, b BV) BV {
 	nb := c.BitNot(b)
-	one := c.Const(a.Width, 1)
-	return c.Add(c.Add(a, nb), one)
+	r := BV{Width: a.Width}
+	var carry u32 = c.allocVar()
+	u := [1]u32{sat.Pos(carry)}
+	_ = c.S.AddClause(u[:])
+	for i := u32(0); i < a.Width; i++ {
+		ab := c.allocVar()
+		AddXorGate(&c.S, ab, a.Bits[i], nb.Bits[i])
+		r.Bits[i] = c.allocVar()
+		AddXorGate(&c.S, r.Bits[i], ab, carry)
+		if i+1 < a.Width {
+			c1 := c.allocVar()
+			AddAndGate(&c.S, c1, a.Bits[i], nb.Bits[i])
+			c2 := c.allocVar()
+			AddAndGate(&c.S, c2, ab, carry)
+			cout := c.allocVar()
+			addOrGate(&c.S, cout, c1, c2)
+			carry = cout
+		}
+	}
+	return r
 }
 
 // Eq returns a SAT variable that is True iff `a == b` bit-for-bit.

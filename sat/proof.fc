@@ -7,8 +7,8 @@
 package sat pure
 
 const (
-	MaxProofClauses usize = 512
-	MaxProofLits    usize = 4096
+	MaxProofClauses usize = 2048
+	MaxProofLits    usize = 16384
 )
 
 type ProofTrace struct {
