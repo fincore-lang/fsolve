@@ -153,10 +153,10 @@ func (s *Solver) propagate() bool {
 }
 
 func (s *Solver) undoTo(mark u32) {
-	for step := u32(0); step < u32(MaxVars) && s.TrailLen > mark; step++ {
+	for s.TrailLen > mark {
 		s.TrailLen--
 		v := s.Trail[s.TrailLen]
-		if usize(v) < MaxVars {
+		if v < MaxVars {
 			s.Assign[v] = ValUnassigned
 		}
 	}
