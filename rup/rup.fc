@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	MaxClauses usize = 32768
-	MaxLits    usize = 262144
+	MaxClauses usize = 196608
+	MaxLits    usize = 1048576
 
 	unset u8 = 0
 	isTrue u8 = 1

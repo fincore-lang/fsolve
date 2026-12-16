@@ -11,8 +11,8 @@ const (
 	Sat     u8 = 1 // Value gives a solution
 	Unsat   u8 = 2 // Cert[:CertLen] is the certificate
 
-	MaxClauses usize = 32768 // formula and learned clauses
-	MaxLits    usize = 262144
+	MaxClauses usize = 196608 // formula and learned clauses
+	MaxLits    usize = 1048576
 	MaxCert    usize = 196608
 
 	none       u32 = 0xFFFFFFFF
@@ -218,7 +218,7 @@ func (s *Solver) load(f const *cnf.Formula) bool {
 	s.CertLen = 0
 	s.certFull = false
 	s.Conflicts = 0
-	for i := usize(0); i < cnf.MaxVars; i++ {
+	for i := usize(0); i <= usize(f.NumVars) && i < cnf.MaxVars; i++ {
 		s.val[i] = 0
 		s.phase[i] = 2
 		s.score[i] = 0

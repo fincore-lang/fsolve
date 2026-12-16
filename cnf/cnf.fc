@@ -3,9 +3,9 @@
 package cnf pure
 
 const (
-	MaxVars    usize = 4096 // variables are 1..MaxVars-1
-	MaxClauses usize = 16384
-	MaxLits    usize = 65536
+	MaxVars    usize = 32768 // variables are 1..MaxVars-1; a certificate has 16-bit literals
+	MaxClauses usize = 131072
+	MaxLits    usize = 393216
 )
 
 func Pos(v u32) u32 { return v << 1 }
