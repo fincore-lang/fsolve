@@ -39,6 +39,7 @@ func (pt *ProofTrace) AddLemma(lits const []u32) bool {
 
 // SolveWithProof runs DPLL and records a complete RUP proof trace on UNSAT.
 func (s *Solver) SolveWithProof(maxSteps u32, trace *ProofTrace) u8 {
+	if s.Full { return ResUnknown }
 	trace.Reset()
 	for step := u32(0); step < maxSteps; step++ {
 		if !s.propagate() {
@@ -120,7 +121,7 @@ func (s *Solver) SolveWithProof(maxSteps u32, trace *ProofTrace) u8 {
 // Returns true ONLY if every lemma in `trace` follows by Reverse Unit Propagation
 // from the original CNF in `orig`, culminating in a verified empty clause `⊥`!
 func VerifyRUPProof(orig const *Solver, trace const *ProofTrace, scratch *Solver) bool {
-	if trace.ClauseCount == 0 {
+	if trace.ClauseCount == 0 || orig.Full {
 		return false
 	}
 	// Copy ONLY original clauses into clean scratch solver

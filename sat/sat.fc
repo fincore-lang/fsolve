@@ -36,6 +36,7 @@ type Solver struct {
 	ClauseCount u32
 	Lits        [MaxLits]u32
 	LitCount    u32
+	Full        bool // a clause or a variable did not fit: no answer and no proof is valid
 
 	Assign      [MaxVars]u8  // ValUnassigned / ValFalse / ValTrue
 	Trail       [MaxVars]u32 // assigned variable order
@@ -53,6 +54,7 @@ func (s *Solver) Reset(numVars u32) {
 	s.NumVars = numVars
 	s.ClauseCount = 0
 	s.LitCount = 0
+	s.Full = false
 	s.TrailLen = 0
 	s.DecDepth = 0
 	s.Conflicts = 0
@@ -64,7 +66,16 @@ func (s *Solver) Reset(numVars u32) {
 
 func (s *Solver) AddClause(lits const []u32) bool {
 	if usize(s.ClauseCount) >= MaxClauses || usize(s.LitCount)+len(lits) > MaxLits {
+		s.Full = true
 		return false
+	}
+	// A literal outside the tables would count as false in both polarities, which makes
+	// every formula with it look contradictory.
+	for i := usize(0); i < len(lits); i++ {
+		if v := LitVar(lits[i]); v == 0 || usize(v) >= MaxVars {
+			s.Full = true
+			return false
+		}
 	}
 	st := s.LitCount
 	for i := usize(0); i < len(lits); i++ {
@@ -164,6 +175,7 @@ func (s *Solver) undoTo(mark u32) {
 
 // Solve runs bounded iterative DPLL/CDCL search up to `maxSteps` iterations.
 func (s *Solver) Solve(maxSteps u32) u8 {
+	if s.Full { return ResUnknown }
 	for step := u32(0); step < maxSteps; step++ {
 		if !s.propagate() {
 			// Conflict -> backtrack to latest unflipped decision level

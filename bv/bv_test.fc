@@ -61,3 +61,15 @@ func TestBitvectorBMCProvesAddCommAndFindsOverflowCounterexample(t *testing.T) {
 		t.Error("extracted BMC counterexample is invalid")
 	}
 }
+
+// Before the check for full tables, a property with more than 255 variables was "proven"
+// whatever it said: here a + b + ... == a for 16-bit values.
+func TestTooManyVariablesProveNothing(t *testing.T) {
+	bmc.Reset()
+	a := bmc.NewVar(16)
+	b := bmc.NewVar(16)
+	x := a
+	for i := u32(0); i < 6; i++ { x = bmc.Add(x, b) }
+	r := bmc.CheckProperty(bmc.Eq(x, a), a, b, 20000)
+	if r.Proven || r.ProofVerified || r.HasCounterex { t.Error("an incomplete formula must have no answer") }
+}
