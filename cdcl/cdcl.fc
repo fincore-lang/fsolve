@@ -38,6 +38,11 @@ type Solver struct {
 	depth  u32
 	score  [cnf.MaxVars]u64
 	bump   u64
+	// Open variables as a heap: the highest score first, then the lowest number. A variable with
+	// a value can be in it too.
+	heap   [cnf.MaxVars]u32
+	place  [cnf.MaxVars]u32 // position in the heap + 1, 0 = not in it
+	heapN  u32
 	seen   [cnf.MaxVars]bool
 	learnt [cnf.MaxVars]u32
 
@@ -148,9 +153,57 @@ func (s *Solver) undo(depth u32) {
 		v := s.trail[s.top] >> 1
 		s.phase[v] = s.val[v]
 		s.val[v] = 0
+		s.insert(v)
 	}
 	s.done = s.top
 	s.depth = depth
+}
+
+func (s const *Solver) before(a u32, b u32) bool { return s.score[a] > s.score[b] || (s.score[a] == s.score[b] && a < b) }
+
+func (s *Solver) put(at u32, v u32) { s.heap[at] = v; s.place[v] = at + 1 }
+
+func (s *Solver) up(at u32) {
+	v := s.heap[at]
+	for step := u32(0); step < 32 && at > 0; step++ {
+		p := (at - 1) / 2
+		if !s.before(v, s.heap[p]) { break }
+		s.put(at, s.heap[p])
+		at = p
+	}
+	s.put(at, v)
+}
+
+func (s *Solver) down(at u32) {
+	v := s.heap[at]
+	for step := u32(0); step < 32; step++ {
+		k := at*2 + 1
+		if k >= s.heapN { break }
+		if k+1 < s.heapN && s.before(s.heap[k+1], s.heap[k]) { k++ }
+		if !s.before(s.heap[k], v) { break }
+		s.put(at, s.heap[k])
+		at = k
+	}
+	s.put(at, v)
+}
+
+func (s *Solver) insert(v u32) {
+	if s.place[v] != 0 || usize(s.heapN) >= cnf.MaxVars { return }
+	s.put(s.heapN, v)
+	s.heapN++
+	s.up(s.heapN - 1)
+}
+
+// choose takes the best open variable out of the heap, 0 = all have values.
+func (s *Solver) choose() u32 {
+	for step := usize(0); step < cnf.MaxVars && s.heapN > 0; step++ {
+		v := s.heap[0]
+		s.place[v] = 0
+		s.heapN--
+		if s.heapN > 0 { s.put(0, s.heap[s.heapN]); s.down(0) }
+		if s.val[v] == 0 { return v }
+	}
+	return 0
 }
 
 func (s *Solver) touch(v u32) {
@@ -158,7 +211,11 @@ func (s *Solver) touch(v u32) {
 	if s.score[v] > (u64(1) << 60) {
 		for i := usize(0); i < cnf.MaxVars; i++ { s.score[i] = s.score[i] >> 40 }
 		s.bump = (s.bump >> 40) + 1
+		// Different scores can become equal, so the order is made again.
+		for i := s.heapN / 2; i > 0; i-- { s.down(i - 1) }
+		return
 	}
+	if s.place[v] != 0 { s.up(s.place[v] - 1) }
 }
 
 // analyze builds the learned clause of conflict `c` (first unique implication point) and
@@ -218,7 +275,10 @@ func (s *Solver) load(f const *cnf.Formula) bool {
 	s.CertLen = 0
 	s.certFull = false
 	s.Conflicts = 0
+	s.heapN = 0
 	for i := usize(0); i <= usize(f.NumVars) && i < cnf.MaxVars; i++ {
+		s.place[i] = 0
+		if i > 0 { s.put(s.heapN, u32(i)); s.heapN++ } // equal scores: the order of the numbers is a heap
 		s.val[i] = 0
 		s.phase[i] = 2
 		s.score[i] = 0
@@ -288,10 +348,7 @@ func (s *Solver) Solve(f const *cnf.Formula, budget u32) u8 {
 			s.bump += (s.bump >> 4) + 1
 			continue
 		}
-		var best u32 = 0
-		for v := u32(1); v <= f.NumVars; v++ {
-			if s.val[v] == 0 && (best == 0 || s.score[v] > s.score[best]) { best = v }
-		}
+		best := s.choose()
 		if best == 0 { return Sat }
 		s.mark[s.depth] = s.top
 		s.depth++
