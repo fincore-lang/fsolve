@@ -1,0 +1,55 @@
+// Package cnf holds a propositional formula in conjunctive normal form. The solver (cdcl)
+// and the proof checker (rup) share only this package.
+package cnf pure
+
+const (
+	MaxVars    usize = 4096 // variables are 1..MaxVars-1
+	MaxClauses usize = 16384
+	MaxLits    usize = 65536
+)
+
+func Pos(v u32) u32 { return v << 1 }
+func Neg(v u32) u32 { return (v << 1) | 1 }
+func Not(lit u32) u32 { return lit ^ 1 }
+func VarOf(lit u32) u32 { return lit >> 1 }
+
+// Formula is a list of clauses. Full means that something did not fit: the formula then has
+// no meaning, and neither the solver nor the checker accepts it.
+type Formula struct {
+	NumVars     u32
+	Start       [MaxClauses + 1]u32 // clause i is Lits[Start[i]..Start[i+1])
+	ClauseCount u32
+	Lits        [MaxLits]u32
+	Full        bool
+}
+
+func (f *Formula) Reset() {
+	f.NumVars = 0
+	f.ClauseCount = 0
+	f.Start[0] = 0
+	f.Full = false
+}
+
+func (f *Formula) NewVar() u32 {
+	if usize(f.NumVars)+1 >= MaxVars { f.Full = true; return 1 }
+	f.NumVars++
+	return f.NumVars
+}
+
+func (f *Formula) Add(lits const []u32) {
+	at := usize(f.Start[f.ClauseCount])
+	if usize(f.ClauseCount) >= MaxClauses || at+len(lits) > MaxLits { f.Full = true; return }
+	for i := usize(0); i < len(lits); i++ {
+		v := VarOf(lits[i])
+		if v == 0 || v > f.NumVars { f.Full = true; return }
+		f.Lits[at+i] = lits[i]
+	}
+	f.ClauseCount++
+	f.Start[f.ClauseCount] = u32(at + len(lits))
+}
+
+func (f *Formula) Add1(a u32) { c := [1]u32{a}; f.Add(c[:]) }
+func (f *Formula) Add2(a u32, b u32) { c := [2]u32{a, b}; f.Add(c[:]) }
+func (f *Formula) Add3(a u32, b u32, d u32) { c := [3]u32{a, b, d}; f.Add(c[:]) }
+
+func (f const *Formula) Clause(i u32) const []u32 { return f.Lits[f.Start[i]:f.Start[i+1]] }

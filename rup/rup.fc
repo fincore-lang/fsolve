@@ -1,0 +1,107 @@
+// Package rup checks certificates of unsatisfiability. It does not use the solver.
+//
+// A certificate is a list of clauses. Each clause must follow from the formula and the
+// earlier clauses by reverse unit propagation: when all its literals are false, unit
+// propagation finds a conflict. The list ends with the empty clause.
+//
+// Bytes: for each clause a 16-bit length and that many 16-bit literals, little endian. The
+// empty clause ends the certificate; bytes after it are an error.
+package rup pure
+
+import (
+	"github.com/fincore-lang/fsolve/cnf"
+)
+
+const (
+	MaxClauses usize = 32768
+	MaxLits    usize = 262144
+
+	unset u8 = 0
+	isTrue u8 = 1
+	isFalse u8 = 2
+)
+
+type Checker struct {
+	start [MaxClauses + 1]u32
+	count u32
+	lits  [MaxLits]u32
+	val   [cnf.MaxVars]u8
+}
+
+func (c const *Checker) value(lit u32) u8 {
+	v := c.val[cnf.VarOf(lit)]
+	if v == unset { return unset }
+	if (v == isTrue) == ((lit & 1) == 0) { return isTrue }
+	return isFalse
+}
+
+func (c *Checker) makeTrue(lit u32) {
+	if (lit & 1) == 0 { c.val[cnf.VarOf(lit)] = isTrue } else { c.val[cnf.VarOf(lit)] = isFalse }
+}
+
+func (c *Checker) append(lits const []u32) bool {
+	at := usize(c.start[c.count])
+	if usize(c.count) >= MaxClauses || at+len(lits) > MaxLits { return false }
+	for i := usize(0); i < len(lits); i++ { c.lits[at+i] = lits[i] }
+	c.count++
+	c.start[c.count] = u32(at + len(lits))
+	return true
+}
+
+// conflict runs unit propagation to the end and reports whether a clause became false.
+func (c *Checker) conflict(numVars u32) bool {
+	// Each round except the last sets at least one variable.
+	for round := u32(0); round <= numVars; round++ {
+		changed := false
+		for i := u32(0); i < c.count; i++ {
+			var unit u32 = 0
+			open := u32(0)
+			done := false
+			for k := c.start[i]; k < c.start[i+1]; k++ {
+				lit := c.lits[k]
+				v := c.value(lit)
+				if v == isTrue { done = true; break }
+				if v == unset && lit != unit { open++; unit = lit }
+				if open > 1 { break }
+			}
+			if done || open > 1 { continue }
+			if open == 0 { return true }
+			c.makeTrue(unit)
+			changed = true
+		}
+		if !changed { return false }
+	}
+	return false
+}
+
+// Check returns true only if `cert` proves that `f` has no solution.
+func (c *Checker) Check(f const *cnf.Formula, cert const []byte) bool {
+	if f.Full { return false }
+	c.count = 0
+	c.start[0] = 0
+	for i := u32(0); i < f.ClauseCount; i++ {
+		if !c.append(f.Clause(i)) { return false }
+	}
+	pos := usize(0)
+	for step := usize(0); step <= len(cert); step++ {
+		if pos+2 > len(cert) { return false }
+		n := usize(cert[pos]) | usize(cert[pos+1])<<8
+		pos += 2
+		if n >= cnf.MaxVars || pos+n*2 > len(cert) { return false }
+		var lemma [cnf.MaxVars]u32
+		for v := usize(0); v <= usize(f.NumVars) && v < cnf.MaxVars; v++ { c.val[v] = unset }
+		for k := usize(0); k < n; k++ {
+			lit := u32(cert[pos]) | u32(cert[pos+1])<<8
+			pos += 2
+			if cnf.VarOf(lit) == 0 || cnf.VarOf(lit) > f.NumVars { return false }
+			lemma[k] = lit
+			// A clause with x and not x is always true; a solver never needs it.
+			if c.value(lit) == isTrue { return false }
+			c.makeTrue(cnf.Not(lit))
+		}
+		if !c.conflict(f.NumVars) { return false }
+		if n == 0 { return pos == len(cert) }
+		if !c.append(lemma[:n]) { return false }
+	}
+	return false
+}
