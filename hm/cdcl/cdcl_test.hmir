@@ -1,0 +1,535 @@
+// Random formulas of the first test: 600 rounds, at least 100 of each answer.
+const @cdcl_test.Rounds: u32 = 600
+const @cdcl_test.MinEach: u32 = 100
+// The generator of the original: seed*Mul + Add, a number is seed >> 33. The first seed is 7.
+const @cdcl_test.Mul: u64 = 6364136223846793005
+const @cdcl_test.Add: u64 = 1442695040888963407
+// FNV-1a over 64 bits, for the digest of the answers.
+const @cdcl_test.FnvStart: u64 = 14695981039346656037
+const @cdcl_test.FnvPrime: u64 = 1099511628211
+// The digest of the FinCore original at 29b4fd4 for the same inputs: hm/_work/orig/digest_test.fc.
+const @cdcl_test.OriginalDigest: u64 = 10492116445585014255
+
+// Tests of package cdcl, with rup as the judge of every Unsat. The first three are the tests of
+// the FinCore original (cdcl_test.fc); the others are new. A test returns 0 when it passes, and
+// the number of the first failed check otherwise.
+var @cdcl_test.f: @cnf.Formula
+var @cdcl_test.f2: @cnf.Formula
+var @cdcl_test.s: @cdcl.Solver
+var @cdcl_test.c: @rup.Checker
+
+// holds: the assignment bits (bit v = variable v) satisfies every clause of g.
+func @cdcl_test.holds(%g: ptr(@cnf.Formula), %bits: u32) -> bool effects [State] {
+  %count: u32 = load (addr %g.ClauseCount)
+  %zero: u32 = const 0
+  %first: usize = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %all: bool = loop (%i: u32 = %zero) {
+    if (ule %count, %i) { break %yes }
+    %cl: slice(u32) = call @cnf.Formula.Clause(%g, %i)
+    %n: usize = field %cl, 1
+    %some: bool = loop (%k: usize = %first) {
+      if (ule %n, %k) { break %no }
+      %lit: u32 = load (addr %cl[%k])
+      %on: bool = ne (bit_and (shr %bits, (shr %lit, 1)), 1), 0
+      %positive: bool = eq (bit_and %lit, 1), 0
+      if (eq %on, %positive) { break %yes }
+      next (add.wrap %k, 1)
+    }
+    if (not %some) { break %no }
+    next (add.wrap %i, 1)
+  }
+  ret %all
+}
+
+// solvable: some assignment of variables 1 .. n satisfies g.
+func @cdcl_test.solvable(%g: ptr(@cnf.Formula), %n: u32) -> bool effects [State] {
+  %two: u32 = const 2
+  %end: u32 = shl %two, %n
+  %zero: u32 = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %found: bool = loop (%a: u32 = %zero) {
+    if (ule %end, %a) { break %no }
+    %ok: bool = call @cdcl_test.holds(%g, %a)
+    if %ok { break %yes }
+    next (add.wrap %a, 2)
+  }
+  ret %found
+}
+
+// solution is the assignment that the solver found, as bits.
+func @cdcl_test.solution(%s: ptr(@cdcl.Solver), %n: u32) -> u32 effects [State] {
+  %one: u32 = const 1
+  %none: u32 = const 0
+  %bits: u32 = loop (%v: u32 = %one, %acc: u32 = %none) {
+    if (ult %n, %v) { break %acc }
+    %on: bool = call @cdcl.Solver.Value(%s, %v)
+    %bit: u32 = if %on {
+      %set: u32 = shl %one, %v
+      yield %set
+    } else { yield %none }
+    next (add.wrap %v, 1), (bit_or %acc, %bit)
+  }
+  ret %bits
+}
+
+// cert is the certificate of the last Solve, cut to size bytes.
+func @cdcl_test.cert(%size: usize) -> slice(u8) effects [State] {
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %zero: usize = const 0
+  %bytes: slice(u8) = slice (addr %s.Cert)[%zero, %size, %size]
+  ret %bytes
+}
+
+// proves: the checker accepts the first size bytes of the certificate for g.
+func @cdcl_test.proves(%g: ptr(@cnf.Formula), %size: usize) -> bool effects [State] {
+  %c: ptr(@rup.Checker) = var_addr @cdcl_test.c
+  %bytes: slice(u8) = call @cdcl_test.cert(%size)
+  %ok: bool = call @rup.Checker.Check(%c, %g, %bytes)
+  ret %ok
+}
+
+// random fills f with n variables and count clauses of three random literals, and returns
+// the next seed. Repeated literals and x with not x occur.
+func @cdcl_test.random(%f: ptr(@cnf.Formula), %n: u32, %count: u32, %seed0: u64) -> u64 effects [State] {
+  call @cnf.Formula.Reset(%f)
+  %zero: u32 = const 0
+  loop (%v: u32 = %zero) {
+    if (ule %n, %v) { break }
+    %unused: u32 = call @cnf.Formula.NewVar(%f)
+    next (add.wrap %v, 1)
+  }
+  %seed: u64 = loop (%i: u32 = %zero, %x: u64 = %seed0) {
+    if (ule %count, %i) { break %x }
+    %x1: u64 = add.wrap (mul.wrap %x, @cdcl_test.Mul), @cdcl_test.Add
+    %x2: u64 = add.wrap (mul.wrap %x1, @cdcl_test.Mul), @cdcl_test.Add
+    %x3: u64 = add.wrap (mul.wrap %x2, @cdcl_test.Mul), @cdcl_test.Add
+    %a: u32 = call @cdcl_test.literal(%x1, %n)
+    %b: u32 = call @cdcl_test.literal(%x2, %n)
+    %c: u32 = call @cdcl_test.literal(%x3, %n)
+    call @cnf.Formula.Add3(%f, %a, %b, %c)
+    next (add.wrap %i, 1), %x3
+  }
+  ret %seed
+}
+
+// literal is the random literal of seed x over variables 1 .. n.
+func @cdcl_test.literal(%x: u64, %n: u32) -> u32 {
+  %r: u32 = convert.wrap (shr %x, 33)
+  %v: u32 = add.wrap (rem %r, %n), 1
+  %lit: u32 = bit_or (shl %v, 1), (bit_and (shr %r, 16), 1)
+  ret %lit
+}
+
+// The answers are compared with a search over all assignments. Each Unsat must have a
+// certificate that the checker accepts, each Sat a real solution.
+func @test.cdcl.SolverAgainstAllAssignments() -> u8 effects [State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %zero: u32 = const 0
+  %ok: u8 = const 0
+  %budget: u32 = const 10000
+  %seed0: u64 = const 7
+  %fewAnswers: u8 = const 3
+  %wrongSat: u8 = const 1
+  %wrongUnsat: u8 = const 2
+  %result: u8 = loop (%round: u32 = %zero, %seed: u64 = %seed0, %sat: u32 = %zero, %unsat: u32 = %zero) {
+    if (ule @cdcl_test.Rounds, %round) {
+      if (or (ult %sat, @cdcl_test.MinEach), (ult %unsat, @cdcl_test.MinEach)) { break %fewAnswers }
+      break %ok
+    }
+    %n: u32 = add.wrap (rem %round, 6), 5
+    %count: u32 = add.wrap (mul.wrap %n, 4), (rem %round, 9)
+    %next: u64 = call @cdcl_test.random(%f, %n, %count, %seed)
+    %want: bool = call @cdcl_test.solvable(%f, %n)
+    %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+    if %want {
+      %bits: u32 = call @cdcl_test.solution(%s, %n)
+      %good: bool = call @cdcl_test.holds(%f, %bits)
+      if (or (ne %r, @cdcl.Sat), (not %good)) { break %wrongSat }
+      next (add.wrap %round, 1), %next, (add.wrap %sat, 1), %unsat
+    }
+    if (ne %r, @cdcl.Unsat) { break %wrongUnsat }
+    %proved: bool = call @cdcl_test.proves(%f, (load (addr %s.CertLen)))
+    if (not %proved) { break %wrongUnsat }
+    next (add.wrap %round, 1), %next, %sat, (add.wrap %unsat, 1)
+  }
+  ret %result
+}
+
+// pigeons: n+1 pigeons in n holes, n <= 16. Variable p*n+h+1 = pigeon p sits in hole h. With
+// extra = 0 the formula has no solution; with extra = 1 one pigeon is left out and it has one.
+func @cdcl_test.pigeons(%g: ptr(@cnf.Formula), %n: u32, %extra: u32) effects [Alloc, State] {
+  call @cnf.Formula.Reset(%g)
+  %pigeons: u32 = sub.wrap (add.wrap %n, 1), %extra
+  %vars: u32 = mul.wrap %pigeons, %n
+  %zero: u32 = const 0
+  loop (%v: u32 = %zero) {
+    if (ule %vars, %v) { break }
+    %unused: u32 = call @cnf.Formula.NewVar(%g)
+    next (add.wrap %v, 1)
+  }
+  %room: usize = const 16
+  %cl: slice(u32) = new_slice %room, %room
+  %start: usize = const 0
+  %width: usize = convert.wrap %n
+  %row: slice(u32) = slice %cl[%start, %width, %width]
+  loop (%p: u32 = %zero) {
+    if (ule %pigeons, %p) { break }
+    loop (%h: u32 = %zero) {
+      if (ule %n, %h) { break }
+      %pos: u32 = call @cnf.Pos((add.wrap (add.wrap (mul.wrap %p, %n), %h), 1))
+      store (addr %row[(convert.wrap %h)]), %pos
+      next (add.wrap %h, 1)
+    }
+    call @cnf.Formula.Add(%g, %row)
+    next (add.wrap %p, 1)
+  }
+  loop (%hole: u32 = %zero) {
+    if (ule %n, %hole) { break }
+    loop (%q1: u32 = %zero) {
+      if (ule %pigeons, %q1) { break }
+      loop (%q2: u32 = %zero) {
+        if (ule %q1, %q2) { break }
+        %a: u32 = call @cnf.Neg((add.wrap (add.wrap (mul.wrap %q1, %n), %hole), 1))
+        %b: u32 = call @cnf.Neg((add.wrap (add.wrap (mul.wrap %q2, %n), %hole), 1))
+        call @cnf.Formula.Add2(%g, %a, %b)
+        next (add.wrap %q2, 1)
+      }
+      next (add.wrap %q1, 1)
+    }
+    next (add.wrap %hole, 1)
+  }
+  ret
+}
+
+func @test.cdcl.CertificateIsBoundToItsFormula() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %f2: ptr(@cnf.Formula) = var_addr @cdcl_test.f2
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %c: ptr(@rup.Checker) = var_addr @cdcl_test.c
+  %five: u32 = const 5
+  %zero: u32 = const 0
+  call @cdcl_test.pigeons(%f, %five, %zero)
+  %budget: u32 = const 20000
+  %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+  %n: usize = load (addr %s.CertLen)
+  %ok: bool = call @cdcl_test.proves(%f, %n)
+  if (or (ne %r, @cdcl.Unsat), (not %ok)) { ret 1 }
+  // The proof must need learned clauses.
+  if (or (eq (load (addr %s.Conflicts)), 0), (ult %n, 10)) { ret 2 }
+  // Another formula: one pigeon less has a solution.
+  call @cnf.Formula.Reset(%f2)
+  %vars: u32 = load (addr %f.NumVars)
+  loop (%v: u32 = %zero) {
+    if (ule %vars, %v) { break }
+    %unused: u32 = call @cnf.Formula.NewVar(%f2)
+    next (add.wrap %v, 1)
+  }
+  %clauses: u32 = load (addr %f.ClauseCount)
+  %one: u32 = const 1
+  loop (%i: u32 = %one) {
+    if (ule %clauses, %i) { break }
+    %cl: slice(u32) = call @cnf.Formula.Clause(%f, %i)
+    call @cnf.Formula.Add(%f2, %cl)
+    next (add.wrap %i, 1)
+  }
+  %other: bool = call @cdcl_test.proves(%f2, %n)
+  if %other { ret 3 }
+  // Damaged certificates.
+  %cut: bool = call @cdcl_test.proves(%f, (sub.wrap %n, 2))
+  %none: bool = call @cdcl_test.proves(%f, (sub.wrap %n, %n))
+  // One if for each call result: see finding 02.
+  if %cut { ret 4 }
+  if %none { ret 4 }
+  %size: usize = const 4
+  %bytes: slice(u8) = new_slice %size, %size
+  %first: usize = const 0
+  %two: usize = const 2
+  %only: slice(u8) = slice %bytes[%first, %two, %two]
+  %alone: bool = call @rup.Checker.Check(%c, %f, %only)
+  if %alone { ret 5 }
+  store (addr %s.Cert[%n]), 0
+  store (addr %s.Cert[(add.wrap %n, 1)]), 0
+  %after: bool = call @cdcl_test.proves(%f, (add.wrap %n, 2))
+  if %after { ret 6 }
+  store (addr %bytes[0]), 1
+  store (addr %bytes[2]), 254
+  store (addr %bytes[3]), 255
+  %big: bool = call @rup.Checker.Check(%c, %f, %bytes)
+  if %big { ret 7 }
+  ret 0
+}
+
+func @test.cdcl.BudgetAndFullFormulaAreUnknown() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %c: ptr(@rup.Checker) = var_addr @cdcl_test.c
+  %seven: u32 = const 7
+  %zero: u32 = const 0
+  call @cdcl_test.pigeons(%f, %seven, %zero)
+  %small: u32 = const 20
+  %r: u8 = call @cdcl.Solver.Solve(%s, %f, %small)
+  if (ne %r, @cdcl.Unknown) { ret 1 }
+  call @cnf.Formula.Reset(%f)
+  %vars: u32 = add.wrap @cnf.MaxVars, 2
+  loop (%v: u32 = %zero) {
+    if (ule %vars, %v) { break }
+    %unused: u32 = call @cnf.Formula.NewVar(%f)
+    next (add.wrap %v, 1)
+  }
+  %one: u32 = const 1
+  %p1: u32 = call @cnf.Pos(%one)
+  %n1: u32 = call @cnf.Neg(%one)
+  call @cnf.Formula.Add1(%f, %p1)
+  call @cnf.Formula.Add1(%f, %n1)
+  %size: usize = const 2
+  %empty: slice(u8) = new_slice %size, %size
+  %hundred: u32 = const 100
+  %full: bool = load (addr %f.Full)
+  %answer: u8 = call @cdcl.Solver.Solve(%s, %f, %hundred)
+  %proved: bool = call @rup.Checker.Check(%c, %f, %empty)
+  if (not %full) { ret 2 }
+  if (ne %answer, @cdcl.Unknown) { ret 3 }
+  if %proved { ret 4 }
+  ret 0
+}
+
+// Six pigeons need more than RestartGap conflicts, so the search restarts at least once. The
+// certificate must still be accepted.
+func @test.cdcl.RestartsKeepTheProof() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %six: u32 = const 6
+  %zero: u32 = const 0
+  call @cdcl_test.pigeons(%f, %six, %zero)
+  %budget: u32 = const 100000
+  %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+  if (ne %r, @cdcl.Unsat) { ret 1 }
+  if (ule (load (addr %s.Conflicts)), @cdcl.RestartGap) { ret 2 }
+  %ok: bool = call @cdcl_test.proves(%f, (load (addr %s.CertLen)))
+  if (not %ok) { ret 3 }
+  ret 0
+}
+
+// n pigeons in n holes have a solution. The clauses of n literals make the watches move.
+func @test.cdcl.LongClausesSat() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %one: u32 = const 1
+  %three: u32 = const 3
+  %eight: u32 = const 8
+  %budget: u32 = const 100000
+  %passed: u8 = const 0
+  %notSat: u8 = const 1
+  %wrong: u8 = const 2
+  %wrongBits: u8 = const 3
+  %result: u8 = loop (%n: u32 = %three) {
+    if (ult %eight, %n) { break %passed }
+    call @cdcl_test.pigeons(%f, %n, %one)
+    %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+    if (ne %r, @cdcl.Sat) { break %notSat }
+    %vars: u32 = load (addr %f.NumVars)
+    // holds reads the solution as bits: check it clause by clause instead.
+    %good: bool = call @cdcl_test.satisfies(%f, %s)
+    if (not %good) { break %wrong }
+    if (ule %vars, 30) {
+      %bits: u32 = call @cdcl_test.solution(%s, %vars)
+      %fits: bool = call @cdcl_test.holds(%f, %bits)
+      if (not %fits) { break %wrongBits }
+      next (add.wrap %n, 1)
+    }
+    next (add.wrap %n, 1)
+  }
+  ret %result
+}
+
+// satisfies: the solution of s makes every clause of g true.
+func @cdcl_test.satisfies(%g: ptr(@cnf.Formula), %s: ptr(@cdcl.Solver)) -> bool effects [State] {
+  %count: u32 = load (addr %g.ClauseCount)
+  %zero: u32 = const 0
+  %first: usize = const 0
+  %yes: bool = const true
+  %no: bool = const false
+  %all: bool = loop (%i: u32 = %zero) {
+    if (ule %count, %i) { break %yes }
+    %cl: slice(u32) = call @cnf.Formula.Clause(%g, %i)
+    %n: usize = field %cl, 1
+    %some: bool = loop (%k: usize = %first) {
+      if (ule %n, %k) { break %no }
+      %lit: u32 = load (addr %cl[%k])
+      %on: bool = call @cdcl.Solver.Value(%s, (shr %lit, 1))
+      %positive: bool = eq (bit_and %lit, 1), 0
+      if (eq %on, %positive) { break %yes }
+      next (add.wrap %k, 1)
+    }
+    if (not %some) { break %no }
+    next (add.wrap %i, 1)
+  }
+  ret %all
+}
+
+// A formula that contradicts itself before any search: the certificate is the empty clause
+// alone, and the checker accepts it. Also with an empty clause in the formula.
+func @test.cdcl.UnsatAtLoad() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  call @cnf.Formula.Reset(%f)
+  %x: u32 = call @cnf.Formula.NewVar(%f)
+  %px: u32 = call @cnf.Pos(%x)
+  %nx: u32 = call @cnf.Neg(%x)
+  call @cnf.Formula.Add1(%f, %px)
+  call @cnf.Formula.Add1(%f, %nx)
+  %budget: u32 = const 10
+  %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+  %n: usize = load (addr %s.CertLen)
+  %ok: bool = call @cdcl_test.proves(%f, %n)
+  if (or (or (ne %r, @cdcl.Unsat), (ne %n, 2)), (not %ok)) { ret 1 }
+  call @cnf.Formula.Reset(%f)
+  %y: u32 = call @cnf.Formula.NewVar(%f)
+  %size: usize = const 1
+  %lits: slice(u32) = new_slice %size, %size
+  %zero: usize = const 0
+  %empty: slice(u32) = slice %lits[%zero, %zero, %zero]
+  call @cnf.Formula.Add(%f, %empty)
+  %r2: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+  %ok2: bool = call @cdcl_test.proves(%f, (load (addr %s.CertLen)))
+  if (or (ne %r2, @cdcl.Unsat), (not %ok2)) { ret 2 }
+  // Value outside the variables is false.
+  %outside: bool = call @cdcl.Solver.Value(%s, @cnf.MaxVars)
+  if %outside { ret 3 }
+  ret 0
+}
+
+// A certificate with one literal changed is rejected: the first literal of the first lemma
+// negated, and the same literal moved to a variable outside the formula.
+func @test.cdcl.CorruptedCertificate() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %five: u32 = const 5
+  %zero: u32 = const 0
+  call @cdcl_test.pigeons(%f, %five, %zero)
+  %budget: u32 = const 20000
+  %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+  %n: usize = load (addr %s.CertLen)
+  %ok: bool = call @cdcl_test.proves(%f, %n)
+  if (or (ne %r, @cdcl.Unsat), (not %ok)) { ret 1 }
+  // Bytes 2 and 3 are the first literal of the first lemma.
+  %low: u8 = load (addr %s.Cert[2])
+  store (addr %s.Cert[2]), (bit_xor %low, 1)
+  %negated: bool = call @cdcl_test.proves(%f, %n)
+  if %negated { ret 2 }
+  store (addr %s.Cert[2]), %low
+  %high: u8 = load (addr %s.Cert[3])
+  store (addr %s.Cert[3]), 127
+  %outside: bool = call @cdcl_test.proves(%f, %n)
+  if %outside { ret 3 }
+  store (addr %s.Cert[3]), %high
+  %again: bool = call @cdcl_test.proves(%f, %n)
+  if (not %again) { ret 4 }
+  ret 0
+}
+
+// feed adds byte b to digest h.
+func @cdcl_test.feed(%h: u64, %b: u8) -> u64 {
+  %wide: u64 = convert.wrap %b
+  %next: u64 = mul.wrap (bit_xor %h, %wide), @cdcl_test.FnvPrime
+  ret %next
+}
+
+// feed32 adds the four bytes of x, low byte first.
+func @cdcl_test.feed32(%h: u64, %x: u32) -> u64 {
+  %b0: u8 = convert.wrap (bit_and %x, 255)
+  %b1: u8 = convert.wrap (bit_and (shr %x, 8), 255)
+  %b2: u8 = convert.wrap (bit_and (shr %x, 16), 255)
+  %b3: u8 = convert.wrap (shr %x, 24)
+  %h0: u64 = call @cdcl_test.feed(%h, %b0)
+  %h1: u64 = call @cdcl_test.feed(%h0, %b1)
+  %h2: u64 = call @cdcl_test.feed(%h1, %b2)
+  %h3: u64 = call @cdcl_test.feed(%h2, %b3)
+  ret %h3
+}
+
+// record adds answer r of the last Solve on f: the answer, Conflicts, CertLen, the
+// certificate, and after Sat the value of each variable.
+func @cdcl_test.record(%h: u64, %r: u8) -> u64 effects [State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %h0: u64 = call @cdcl_test.feed(%h, %r)
+  %h1: u64 = call @cdcl_test.feed32(%h0, (load (addr %s.Conflicts)))
+  %len: usize = load (addr %s.CertLen)
+  %len32: u32 = convert.wrap %len
+  %h2: u64 = call @cdcl_test.feed32(%h1, %len32)
+  %zero: usize = const 0
+  %h3: u64 = loop (%i: usize = %zero, %acc: u64 = %h2) {
+    if (ule %len, %i) { break %acc }
+    %fed: u64 = call @cdcl_test.feed(%acc, (load (addr %s.Cert[%i])))
+    next (add.wrap %i, 1), %fed
+  }
+  if (ne %r, @cdcl.Sat) { ret %h3 }
+  %vars: u32 = load (addr %f.NumVars)
+  %one: u32 = const 1
+  %h4: u64 = loop (%v: u32 = %one, %acc2: u64 = %h3) {
+    if (ult %vars, %v) { break %acc2 }
+    %on: bool = call @cdcl.Solver.Value(%s, %v)
+    %bit: u8 = if %on {
+      %t: u8 = const 1
+      yield %t
+    } else {
+      %z: u8 = const 0
+      yield %z
+    }
+    %fed2: u64 = call @cdcl_test.feed(%acc2, %bit)
+    next (add.wrap %v, 1), %fed2
+  }
+  ret %h4
+}
+
+// Digest: answers, conflict counts, certificates and solutions are the same bytes as those of
+// the FinCore original, for the random formulas of the first test and for pigeons.
+func @test.cdcl.Digest() -> u8 effects [Alloc, State] {
+  %f: ptr(@cnf.Formula) = var_addr @cdcl_test.f
+  %s: ptr(@cdcl.Solver) = var_addr @cdcl_test.s
+  %zero: u32 = const 0
+  %one: u32 = const 1
+  %seed0: u64 = const 7
+  %start: u64 = const 14695981039346656037
+  %budget: u32 = const 10000
+  %random: u64 = loop (%round: u32 = %zero, %seed: u64 = %seed0, %h: u64 = %start) {
+    if (ule @cdcl_test.Rounds, %round) { break %h }
+    %n: u32 = add.wrap (rem %round, 6), 5
+    %count: u32 = add.wrap (mul.wrap %n, 4), (rem %round, 9)
+    %next: u64 = call @cdcl_test.random(%f, %n, %count, %seed)
+    %r: u8 = call @cdcl.Solver.Solve(%s, %f, %budget)
+    %fed: u64 = call @cdcl_test.record(%h, %r)
+    next (add.wrap %round, 1), %next, %fed
+  }
+  %five: u32 = const 5
+  %six: u32 = const 6
+  %seven: u32 = const 7
+  %small: u32 = const 20
+  %mid: u32 = const 20000
+  %large: u32 = const 100000
+  call @cdcl_test.pigeons(%f, %five, %zero)
+  %r5: u8 = call @cdcl.Solver.Solve(%s, %f, %mid)
+  %h5: u64 = call @cdcl_test.record(%random, %r5)
+  call @cdcl_test.pigeons(%f, %six, %zero)
+  %r6: u8 = call @cdcl.Solver.Solve(%s, %f, %large)
+  %h6: u64 = call @cdcl_test.record(%h5, %r6)
+  call @cdcl_test.pigeons(%f, %seven, %zero)
+  %r7: u8 = call @cdcl.Solver.Solve(%s, %f, %small)
+  %h7: u64 = call @cdcl_test.record(%h6, %r7)
+  %three: u32 = const 3
+  %eight: u32 = const 8
+  %all: u64 = loop (%n2: u32 = %three, %acc: u64 = %h7) {
+    if (ult %eight, %n2) { break %acc }
+    call @cdcl_test.pigeons(%f, %n2, %one)
+    %r8: u8 = call @cdcl.Solver.Solve(%s, %f, %large)
+    %fed8: u64 = call @cdcl_test.record(%acc, %r8)
+    next (add.wrap %n2, 1), %fed8
+  }
+  if (ne %all, @cdcl_test.OriginalDigest) { ret 1 }
+  ret 0
+}

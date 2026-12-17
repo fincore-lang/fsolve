@@ -1,0 +1,227 @@
+// Package sat, part 2: proofs by reverse unit propagation (RUP).
+//
+// SolveWithProof records, for an answer ResUnsat, a list of lemmas that ends with the empty
+// clause. VerifyRUPProof trusts nothing of the solver: it takes the original clauses and the
+// lemmas, and checks that each lemma C follows by unit propagation alone (formula and not C
+// give a conflict). Each checked lemma joins the formula for the next ones.
+
+// The lemmas and their literals that a ProofTrace holds.
+const @sat.MaxProofClauses: u32 = 2048
+const @sat.MaxProofLits: u32 = 16384
+
+// ProofTrace fields: Clauses[0..ClauseCount) are the lemmas in order, with their literals in
+// Lits[0..LitCount). A lemma that does not fit is dropped.
+type @sat.ProofTrace = struct(Clauses: array(@sat.MaxProofClauses, @sat.Clause), ClauseCount: u32, Lits: array(@sat.MaxProofLits, u32), LitCount: u32)
+
+func @sat.ProofTrace.Reset(%pt: ptr(@sat.ProofTrace)) effects [State] {
+  store (addr %pt.ClauseCount), 0
+  store (addr %pt.LitCount), 0
+  ret
+}
+
+// AddLemma appends a lemma and says whether it fit.
+func @sat.ProofTrace.AddLemma(%pt: ptr(@sat.ProofTrace), %lits: slice(u32)) -> bool effects [State] {
+  %n: usize = field %lits, 1
+  %count: u32 = load (addr %pt.ClauseCount)
+  %used: u32 = load (addr %pt.LitCount)
+  %room_lits: usize = const @sat.MaxProofLits
+  %used_wide: usize = convert.wrap %used
+  // used + n <= MaxProofLits, written so that it cannot wrap.
+  %fits: bool = and (ule %used_wide, %room_lits), (ule %n, (sub.wrap %room_lits, %used_wide))
+  if (or (ule @sat.MaxProofClauses, %count), (not %fits)) { ret false }
+  %zero: usize = const 0
+  loop (%i: usize = %zero) {
+    if (ule %n, %i) { break }
+    %at: u32 = add.wrap %used, (convert.wrap %i)
+    store (addr %pt.Lits[(convert.wrap %at)]), (load (addr %lits[%i]))
+    next (add.wrap %i, 1)
+  }
+  %len: u32 = convert.wrap %n
+  store (addr %pt.LitCount), (add.wrap %used, %len)
+  store (addr %pt.Clauses[(convert.wrap %count)]), (make (%used, (convert.wrap %len)))
+  store (addr %pt.ClauseCount), (add.wrap %count, 1)
+  ret true
+}
+
+// decisionLemma writes into Lemma the negation of the decisions of levels 0 .. levels-1 under
+// the current assignment, and returns it as a slice.
+func @sat.Solver.decisionLemma(%s: ptr(@sat.Solver), %levels: u32) -> slice(u32) effects [State] {
+  %zero: u32 = const 0
+  %n: u32 = loop (%d: u32 = %zero) {
+    if (or (ule %levels, %d), (ule @sat.MaxVars, %d)) { break %d }
+    %dv: u32 = load (addr %s.DecVar[(convert.wrap %d)])
+    %val: u8 = load (addr %s.Assign[(convert.wrap %dv)])
+    %lit: u32 = if (eq %val, @sat.ValTrue) {
+      %neg: u32 = call @sat.Neg(%dv)
+      yield %neg
+    } else {
+      %pos: u32 = call @sat.Pos(%dv)
+      yield %pos
+    }
+    store (addr %s.Lemma[(convert.wrap %d)]), %lit
+    next (add.wrap %d, 1)
+  }
+  %buf: ptr(array(@sat.MaxVars, u32)) = addr %s.Lemma
+  %lo: usize = const 0
+  %hi: usize = convert.wrap %n
+  %lits: slice(u32) = slice %buf[%lo, %hi, %hi]
+  ret %lits
+}
+
+// backtrack undoes decision levels until one whose negation was not tried yet, and tries it.
+// It says false when no such level is left. With `record`, each level where both values
+// failed adds the shorter lemma over the levels below it to `trace`.
+func @sat.Solver.backtrack(%s: ptr(@sat.Solver), %trace: ptr(@sat.ProofTrace), %record: bool) -> bool effects [State] {
+  %zero: u32 = const 0
+  %no: bool = const false
+  %yes: bool = const true
+  %found: bool = loop (%b: u32 = %zero) {
+    %depth: u32 = load (addr %s.DecDepth)
+    if (or (ule @sat.MaxVars, %b), (eq %depth, 0)) { break %no }
+    %level: u32 = sub.wrap %depth, 1
+    store (addr %s.DecDepth), %level
+    %mark: u32 = load (addr %s.DecStack[(convert.wrap %level)])
+    call @sat.Solver.undoTo(%s, %mark)
+    %flipped: ptr(bool) = addr %s.DecFlipped[(convert.wrap %level)]
+    if (not (load %flipped)) {
+      %dv: u32 = load (addr %s.DecVar[(convert.wrap %level)])
+      store %flipped, true
+      store (addr %s.DecDepth), %depth
+      %neg: u32 = call @sat.Neg(%dv)
+      %ignored: bool = call @sat.Solver.assignLit(%s, %neg)
+      break %yes
+    }
+    if %record {
+      %short: slice(u32) = call @sat.Solver.decisionLemma(%s, %level)
+      %kept: bool = call @sat.ProofTrace.AddLemma(%trace, %short)
+    }
+    next (add.wrap %b, 1)
+  }
+  ret %found
+}
+
+// search runs at most max_steps steps of DPLL. With `record` it writes the proof of an answer
+// ResUnsat into `trace`; without it `trace` is not touched and may be nil.
+func @sat.Solver.search(%s: ptr(@sat.Solver), %max_steps: u32, %trace: ptr(@sat.ProofTrace), %record: bool) -> u8 effects [State] {
+  if (load (addr %s.Full)) { ret @sat.ResUnknown }
+  if %record { call @sat.ProofTrace.Reset(%trace) }
+  %zero: u32 = const 0
+  loop (%step: u32 = %zero) {
+    if (ule %max_steps, %step) { break }
+    %quiet: bool = call @sat.Solver.propagate(%s)
+    if (not %quiet) {
+      if %record {
+        %lemma: slice(u32) = call @sat.Solver.decisionLemma(%s, (load (addr %s.DecDepth)))
+        %kept: bool = call @sat.ProofTrace.AddLemma(%trace, %lemma)
+      }
+      %back: bool = call @sat.Solver.backtrack(%s, %trace, %record)
+      if (not %back) {
+        if %record {
+          %empty: slice(u32) = call @sat.Solver.decisionLemma(%s, %zero)
+          %kept_empty: bool = call @sat.ProofTrace.AddLemma(%trace, %empty)
+        }
+        ret @sat.ResUnsat
+      }
+      next (add.wrap %step, 1)
+    }
+    // The next unassigned variable, or 0 when all have a value.
+    %num_vars: u32 = load (addr %s.NumVars)
+    %one: u32 = const 1
+    %pick: u32 = loop (%v: u32 = %one) {
+      if (or (ult %num_vars, %v), (ule @sat.MaxVars, %v)) { break %zero }
+      if (eq (load (addr %s.Assign[(convert.wrap %v)])), @sat.ValUnassigned) { break %v }
+      next (add.wrap %v, 1)
+    }
+    if (eq %pick, 0) { ret @sat.ResSat }
+    %level: u32 = load (addr %s.DecDepth)
+    if (ule @sat.MaxVars, %level) { ret @sat.ResUnknown }
+    store (addr %s.DecStack[(convert.wrap %level)]), (load (addr %s.TrailLen))
+    store (addr %s.DecVar[(convert.wrap %level)]), %pick
+    store (addr %s.DecFlipped[(convert.wrap %level)]), false
+    store (addr %s.DecDepth), (add.wrap %level, 1)
+    %pos: u32 = call @sat.Pos(%pick)
+    %ignored: bool = call @sat.Solver.assignLit(%s, %pos)
+    next (add.wrap %step, 1)
+  }
+  ret @sat.ResUnknown
+}
+
+// Solve runs at most max_steps steps of DPLL and returns ResSat, ResUnsat or ResUnknown.
+func @sat.Solver.Solve(%s: ptr(@sat.Solver), %max_steps: u32) -> u8 effects [State] {
+  %none: ptr(@sat.ProofTrace) = nil
+  %no: bool = const false
+  %r: u8 = call @sat.Solver.search(%s, %max_steps, %none, %no)
+  ret %r
+}
+
+// SolveWithProof is Solve that also records a RUP proof of an answer ResUnsat in `trace`.
+func @sat.Solver.SolveWithProof(%s: ptr(@sat.Solver), %max_steps: u32, %trace: ptr(@sat.ProofTrace)) -> u8 effects [State] {
+  %yes: bool = const true
+  %r: u8 = call @sat.Solver.search(%s, %max_steps, %trace, %yes)
+  ret %r
+}
+
+// litsOf is the slice of `len` literals from `start` of a table of literals.
+func @sat.litsOf(%table: ptr(array(@sat.MaxLits, u32)), %start: u32, %len: u16) -> slice(u32) {
+  %lo: usize = convert.wrap %start
+  %hi: usize = add.wrap %lo, (convert.wrap %len)
+  %cap: usize = const @sat.MaxLits
+  %lits: slice(u32) = slice %table[%lo, %hi, %cap]
+  ret %lits
+}
+
+// VerifyRUPProof says true only when every lemma of `trace` follows by reverse unit
+// propagation from the clauses of `orig` and the lemmas before it, and the empty clause is
+// among them. `scratch` is overwritten.
+func @sat.VerifyRUPProof(%orig: ptr(@sat.Solver), %trace: ptr(@sat.ProofTrace), %scratch: ptr(@sat.Solver)) -> bool effects [State] {
+  %lemmas: u32 = load (addr %trace.ClauseCount)
+  if (or (eq %lemmas, 0), (load (addr %orig.Full))) { ret false }
+  call @sat.Solver.Reset(%scratch, (load (addr %orig.NumVars)))
+  %count: u32 = load (addr %orig.ClauseCount)
+  %orig_lits: ptr(array(@sat.MaxLits, u32)) = addr %orig.Lits
+  %zero: u32 = const 0
+  loop (%ci: u32 = %zero) {
+    if (ule %count, %ci) { break }
+    %cl: @sat.Clause = load (addr %orig.Clauses[(convert.wrap %ci)])
+    %lits: slice(u32) = call @sat.litsOf(%orig_lits, (field %cl.Start), (field %cl.Len))
+    %ignored: bool = call @sat.Solver.AddClause(%scratch, %lits)
+    next (add.wrap %ci, 1)
+  }
+  %trace_lits: ptr(array(@sat.MaxProofLits, u32)) = addr %trace.Lits
+  %no: bool = const false
+  %yes: bool = const true
+  %derived: bool = loop (%pi: u32 = %zero) {
+    if (ule %lemmas, %pi) { break %no }
+    %pcl: @sat.Clause = load (addr %trace.Clauses[(convert.wrap %pi)])
+    %start: u32 = field %pcl.Start
+    %len: u32 = convert.wrap (field %pcl.Len)
+    // Assume the negation of every literal of the lemma.
+    loop (%v: u32 = %zero) {
+      if (ule @sat.MaxVars, %v) { break }
+      store (addr %scratch.Assign[(convert.wrap %v)]), @sat.ValUnassigned
+      next (add.wrap %v, 1)
+    }
+    store (addr %scratch.TrailLen), 0
+    %conflict: bool = loop (%k: u32 = %zero) {
+      if (ule %len, %k) { break %no }
+      %lit: u32 = load (addr %trace.Lits[(convert.wrap (add.wrap %start, %k))])
+      %not_lit: u32 = call @sat.LitNot(%lit)
+      %ok: bool = call @sat.Solver.assignLit(%scratch, %not_lit)
+      if (not %ok) { break %yes }
+      next (add.wrap %k, 1)
+    }
+    if (not %conflict) {
+      // Unit propagation alone must reach a conflict.
+      %quiet: bool = call @sat.Solver.propagate(%scratch)
+      if %quiet { ret false }
+      yield
+    }
+    if (eq %len, 0) { break %yes }
+    // A checked lemma joins the formula.
+    %lemma: slice(u32) = call @sat.litsOf(%trace_lits, %start, (field %pcl.Len))
+    %added: bool = call @sat.Solver.AddClause(%scratch, %lemma)
+    if (not %added) { ret false }
+    next (add.wrap %pi, 1)
+  }
+  ret %derived
+}

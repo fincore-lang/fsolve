@@ -1,0 +1,288 @@
+// Package sat: a small DPLL solver for clauses of propositional logic, with unit propagation,
+// chronological backtracking over decisions and a model. All state lives in a Solver that the
+// caller provides; nothing is allocated.
+//
+// A literal of variable v (1 .. MaxVars-1) is 2*v (positive) or 2*v+1 (negated).
+// Variable 0 is not a variable: a clause with it makes the solver Full.
+
+// The variables, the clauses and the literals of all clauses that a Solver holds.
+const @sat.MaxVars: u32 = 256
+const @sat.MaxClauses: u32 = 2048
+const @sat.MaxLits: u32 = 16384
+// The literals of a clause that AddClause1, AddClause2 and AddClause3 take.
+const @sat.MaxSmall: u32 = 3
+
+// The value of a variable in Solver.Assign.
+const @sat.ValUnassigned: u8 = 0
+const @sat.ValFalse: u8 = 1
+const @sat.ValTrue: u8 = 2
+
+// The answer of Solve and SolveWithProof.
+const @sat.ResUnknown: u8 = 0
+const @sat.ResSat: u8 = 1
+const @sat.ResUnsat: u8 = 2
+
+// A clause: Len literals from Lits[Start] of the table that holds it.
+type @sat.Clause = struct(Start: u32, Len: u16)
+
+// Solver fields:
+// NumVars: the highest variable; Clauses[0..ClauseCount) and Lits[0..LitCount): the formula.
+// Full: a clause or a variable did not fit, so no answer and no proof is valid.
+// Assign: a Val* per variable. Trail[0..TrailLen): the assigned variables in order.
+// DecStack, DecVar, DecFlipped [0..DecDepth): per decision level, the trail length before the
+// decision, the decided variable, and whether its negation is being tried.
+// Conflicts and Propagations: counters. Small and Lemma: buffers for the clause that
+// AddClause1..3 and the search build before they add it.
+type @sat.Solver = struct(NumVars: u32, Clauses: array(@sat.MaxClauses, @sat.Clause), ClauseCount: u32, Lits: array(@sat.MaxLits, u32), LitCount: u32, Full: bool, Assign: array(@sat.MaxVars, u8), Trail: array(@sat.MaxVars, u32), TrailLen: u32, DecStack: array(@sat.MaxVars, u32), DecVar: array(@sat.MaxVars, u32), DecFlipped: array(@sat.MaxVars, bool), DecDepth: u32, Conflicts: u32, Propagations: u32, Small: array(@sat.MaxSmall, u32), Lemma: array(@sat.MaxVars, u32))
+
+// The result of scanning one clause: a true literal was found, the number of open literals
+// (a repeated literal counts once when it follows itself), and the last open literal.
+type @sat.Scan = struct(Satisfied: bool, Open: u32, Last: u32)
+
+// Pos is the positive literal of variable v.
+func @sat.Pos(%v: u32) -> u32 {
+  ret (shl %v, 1)
+}
+
+// Neg is the negated literal of variable v.
+func @sat.Neg(%v: u32) -> u32 {
+  ret (bit_or (shl %v, 1), 1)
+}
+
+func @sat.LitVar(%lit: u32) -> u32 {
+  ret (shr %lit, 1)
+}
+
+func @sat.LitIsNeg(%lit: u32) -> bool {
+  ret (ne (bit_and %lit, 1), 0)
+}
+
+func @sat.LitNot(%lit: u32) -> u32 {
+  ret (bit_xor %lit, 1)
+}
+
+// Reset empties the solver for a formula over variables 1 .. num_vars (at most MaxVars-1).
+func @sat.Solver.Reset(%s: ptr(@sat.Solver), %num_vars: u32) effects [State] {
+  %too_many: bool = ule @sat.MaxVars, %num_vars
+  %n: u32 = if %too_many {
+    yield (sub.wrap @sat.MaxVars, 1)
+  } else {
+    yield %num_vars
+  }
+  store (addr %s.NumVars), %n
+  store (addr %s.ClauseCount), 0
+  store (addr %s.LitCount), 0
+  store (addr %s.Full), false
+  store (addr %s.TrailLen), 0
+  store (addr %s.DecDepth), 0
+  store (addr %s.Conflicts), 0
+  store (addr %s.Propagations), 0
+  %first: u32 = const 0
+  loop (%v: u32 = %first) {
+    if (ule @sat.MaxVars, %v) { break }
+    store (addr %s.Assign[(convert.wrap %v)]), @sat.ValUnassigned
+    next (add.wrap %v, 1)
+  }
+  ret
+}
+
+// AddClause adds the clause `lits` and says whether it fit. A clause that does not fit, or a
+// literal of variable 0 or of a variable from MaxVars up, makes the solver Full.
+func @sat.Solver.AddClause(%s: ptr(@sat.Solver), %lits: slice(u32)) -> bool effects [State] {
+  %n: usize = field %lits, 1
+  %count: u32 = load (addr %s.ClauseCount)
+  %used: u32 = load (addr %s.LitCount)
+  %room_lits: usize = const @sat.MaxLits
+  %used_wide: usize = convert.wrap %used
+  // used + n <= MaxLits, written so that it cannot wrap.
+  %fits: bool = and (ule %used_wide, %room_lits), (ule %n, (sub.wrap %room_lits, %used_wide))
+  if (or (ule @sat.MaxClauses, %count), (not %fits)) {
+    store (addr %s.Full), true
+    ret false
+  }
+  // A literal outside the tables would count as false in both polarities, which makes every
+  // formula with it look contradictory.
+  %zero: usize = const 0
+  %no: bool = const false
+  %yes: bool = const true
+  %bad: bool = loop (%i: usize = %zero) {
+    if (ule %n, %i) { break %no }
+    %v: u32 = call @sat.LitVar((load (addr %lits[%i])))
+    if (or (eq %v, 0), (ule @sat.MaxVars, %v)) { break %yes }
+    next (add.wrap %i, 1)
+  }
+  if %bad {
+    store (addr %s.Full), true
+    ret false
+  }
+  loop (%j: usize = %zero) {
+    if (ule %n, %j) { break }
+    %lit: u32 = load (addr %lits[%j])
+    %w: u32 = call @sat.LitVar(%lit)
+    if (ult (load (addr %s.NumVars)), %w) { store (addr %s.NumVars), %w }
+    %at: u32 = add.wrap %used, (convert.wrap %j)
+    store (addr %s.Lits[(convert.wrap %at)]), %lit
+    next (add.wrap %j, 1)
+  }
+  %len: u32 = convert.wrap %n
+  store (addr %s.LitCount), (add.wrap %used, %len)
+  store (addr %s.Clauses[(convert.wrap %count)]), (make (%used, (convert.wrap %len)))
+  store (addr %s.ClauseCount), (add.wrap %count, 1)
+  ret true
+}
+
+// small is the slice of the first n literals in Small.
+func @sat.Solver.small(%s: ptr(@sat.Solver), %n: {u32 | ule(self, @sat.MaxSmall)}) -> slice(u32) {
+  %buf: ptr(array(@sat.MaxSmall, u32)) = addr %s.Small
+  %lo: usize = const 0
+  %hi: usize = convert.wrap %n
+  %lits: slice(u32) = slice %buf[%lo, %hi, %hi]
+  ret %lits
+}
+
+// AddClause1, AddClause2 and AddClause3 add a clause of one, two or three literals, as AddClause.
+func @sat.Solver.AddClause1(%s: ptr(@sat.Solver), %a: u32) -> bool effects [State] {
+  store (addr %s.Small[0]), %a
+  %k: u32 = const 1
+  %n: {u32 | ule(self, @sat.MaxSmall)} = refine %k
+  %lits: slice(u32) = call @sat.Solver.small(%s, %n)
+  %ok: bool = call @sat.Solver.AddClause(%s, %lits)
+  ret %ok
+}
+
+func @sat.Solver.AddClause2(%s: ptr(@sat.Solver), %a: u32, %b: u32) -> bool effects [State] {
+  store (addr %s.Small[0]), %a
+  store (addr %s.Small[1]), %b
+  %k: u32 = const 2
+  %n: {u32 | ule(self, @sat.MaxSmall)} = refine %k
+  %lits: slice(u32) = call @sat.Solver.small(%s, %n)
+  %ok: bool = call @sat.Solver.AddClause(%s, %lits)
+  ret %ok
+}
+
+func @sat.Solver.AddClause3(%s: ptr(@sat.Solver), %a: u32, %b: u32, %c: u32) -> bool effects [State] {
+  store (addr %s.Small[0]), %a
+  store (addr %s.Small[1]), %b
+  store (addr %s.Small[2]), %c
+  %k: u32 = const 3
+  %n: {u32 | ule(self, @sat.MaxSmall)} = refine %k
+  %lits: slice(u32) = call @sat.Solver.small(%s, %n)
+  %ok: bool = call @sat.Solver.AddClause(%s, %lits)
+  ret %ok
+}
+
+// evalLit is the value of a literal under the current assignment.
+func @sat.Solver.evalLit(%s: ptr(@sat.Solver), %lit: u32) -> u8 effects [State] {
+  %v: u32 = call @sat.LitVar(%lit)
+  if (ule @sat.MaxVars, %v) { ret @sat.ValFalse }
+  %a: u8 = load (addr %s.Assign[(convert.wrap %v)])
+  if (eq %a, @sat.ValUnassigned) { ret @sat.ValUnassigned }
+  %neg: bool = call @sat.LitIsNeg(%lit)
+  if %neg {
+    if (eq %a, @sat.ValTrue) { ret @sat.ValFalse }
+    ret @sat.ValTrue
+  }
+  ret %a
+}
+
+// assignLit makes `lit` true. It says false when the variable already has the other value,
+// or when the literal is outside the tables.
+func @sat.Solver.assignLit(%s: ptr(@sat.Solver), %lit: u32) -> bool effects [State] {
+  %v: u32 = call @sat.LitVar(%lit)
+  if (or (ule @sat.MaxVars, %v), (eq %v, 0)) { ret false }
+  %neg: bool = call @sat.LitIsNeg(%lit)
+  %want: u8 = if %neg {
+    yield @sat.ValFalse
+  } else {
+    yield @sat.ValTrue
+  }
+  %cell: ptr(u8) = addr %s.Assign[(convert.wrap %v)]
+  %now: u8 = load %cell
+  if (ne %now, @sat.ValUnassigned) { ret (eq %now, %want) }
+  store %cell, %want
+  %len: u32 = load (addr %s.TrailLen)
+  if (ult %len, @sat.MaxVars) {
+    store (addr %s.Trail[(convert.wrap %len)]), %v
+    store (addr %s.TrailLen), (add.wrap %len, 1)
+  }
+  ret true
+}
+
+// scan evaluates the literals of one clause.
+func @sat.Solver.scan(%s: ptr(@sat.Solver), %cl: @sat.Clause) -> @sat.Scan effects [State] {
+  %start: u32 = field %cl.Start
+  %len: u32 = convert.wrap (field %cl.Len)
+  %zero: u32 = const 0
+  %r: @sat.Scan = loop (%k: u32 = %zero, %open: u32 = %zero, %last: u32 = %zero) {
+    if (ule %len, %k) {
+      %done: @sat.Scan = make (false, %open, %last)
+      break %done
+    }
+    %lit: u32 = load (addr %s.Lits[(convert.wrap (add.wrap %start, %k))])
+    %val: u8 = call @sat.Solver.evalLit(%s, %lit)
+    if (eq %val, @sat.ValTrue) {
+      %yes: @sat.Scan = make (true, %open, %last)
+      break %yes
+    }
+    %new: bool = and (eq %val, @sat.ValUnassigned), (or (eq %open, 0), (ne %lit, %last))
+    if %new { next (add.wrap %k, 1), (add.wrap %open, 1), %lit }
+    next (add.wrap %k, 1), %open, %last
+  }
+  ret %r
+}
+
+// propagate assigns the literal of every unit clause until nothing changes. It says false on
+// a conflict.
+func @sat.Solver.propagate(%s: ptr(@sat.Solver)) -> bool effects [State] {
+  %zero: u32 = const 0
+  %no: bool = const false
+  %yes: bool = const true
+  loop (%round: u32 = %zero) {
+    if (ule @sat.MaxVars, %round) { break }
+    %count: u32 = load (addr %s.ClauseCount)
+    %changed: bool = loop (%ci: u32 = %zero, %any: bool = %no) {
+      if (ule %count, %ci) { break %any }
+      %cl: @sat.Clause = load (addr %s.Clauses[(convert.wrap %ci)])
+      %scan: @sat.Scan = call @sat.Solver.scan(%s, %cl)
+      if (field %scan.Satisfied) { next (add.wrap %ci, 1), %any }
+      %open: u32 = field %scan.Open
+      if (eq %open, 0) {
+        store (addr %s.Conflicts), (add.wrap (load (addr %s.Conflicts)), 1)
+        ret false
+      }
+      if (eq %open, 1) {
+        %ok: bool = call @sat.Solver.assignLit(%s, (field %scan.Last))
+        if (not %ok) {
+          store (addr %s.Conflicts), (add.wrap (load (addr %s.Conflicts)), 1)
+          ret false
+        }
+        store (addr %s.Propagations), (add.wrap (load (addr %s.Propagations)), 1)
+        next (add.wrap %ci, 1), %yes
+      }
+      next (add.wrap %ci, 1), %any
+    }
+    if (not %changed) { break }
+    next (add.wrap %round, 1)
+  }
+  ret true
+}
+
+// undoTo unassigns the variables of the trail from position `mark` on.
+func @sat.Solver.undoTo(%s: ptr(@sat.Solver), %mark: u32) effects [State] {
+  %top: u32 = load (addr %s.TrailLen)
+  loop (%len: u32 = %top) {
+    if (ule %len, %mark) { break }
+    %last: u32 = sub.wrap %len, 1
+    store (addr %s.TrailLen), %last
+    %v: u32 = load (addr %s.Trail[(convert.wrap %last)])
+    if (ult %v, @sat.MaxVars) { store (addr %s.Assign[(convert.wrap %v)]), @sat.ValUnassigned }
+    next %last
+  }
+  ret
+}
+
+// ModelVal is the value of variable v in the model after ResSat.
+func @sat.Solver.ModelVal(%s: ptr(@sat.Solver), %v: u32) -> bool effects [State] {
+  if (ule @sat.MaxVars, %v) { ret false }
+  ret (eq (load (addr %s.Assign[(convert.wrap %v)])), @sat.ValTrue)
+}

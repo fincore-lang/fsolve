@@ -1,0 +1,53 @@
+// Tests of package sat (port of sat/sat_test.fc).
+
+// A satisfiable formula has the expected model; a forged proof of it is refused; an
+// unsatisfiable formula has a proof that the checker accepts.
+func @test.sat.SolveSatisfiableAndUnsatisfiable() -> u8 effects [Alloc, State] {
+  %s: ptr(@sat.Solver) = new
+  %sc: ptr(@sat.Solver) = new
+  %tr: ptr(@sat.ProofTrace) = new
+  %one: u32 = const 1
+  %two: u32 = const 2
+  %three: u32 = const 3
+  %p1: u32 = call @sat.Pos(%one)
+  %p2: u32 = call @sat.Pos(%two)
+  %p3: u32 = call @sat.Pos(%three)
+  %n1: u32 = call @sat.Neg(%one)
+  %n2: u32 = call @sat.Neg(%two)
+  %n3: u32 = call @sat.Neg(%three)
+  // 1. (x1 | x2) & (~x1 | x3) & (~x2 | ~x3) & x1: x1 = T, x2 = F, x3 = T.
+  call @sat.Solver.Reset(%s, %three)
+  %a1: bool = call @sat.Solver.AddClause2(%s, %p1, %p2)
+  %a2: bool = call @sat.Solver.AddClause2(%s, %n1, %p3)
+  %a3: bool = call @sat.Solver.AddClause2(%s, %n2, %n3)
+  %a4: bool = call @sat.Solver.AddClause1(%s, %p1)
+  %steps: u32 = const 1000
+  %r1: u8 = call @sat.Solver.Solve(%s, %steps)
+  if (ne %r1, @sat.ResSat) { ret 1 }
+  %m1: bool = call @sat.Solver.ModelVal(%s, %one)
+  %m2: bool = call @sat.Solver.ModelVal(%s, %two)
+  %m3: bool = call @sat.Solver.ModelVal(%s, %three)
+  // Nested ifs: `or` of these bool values hits finding 01 (x64 selection check).
+  if (not %m1) { ret 2 }
+  if %m2 { ret 2 }
+  if (not %m3) { ret 2 }
+  // The checker must refuse a forged proof (only the empty clause) of a satisfiable formula.
+  call @sat.ProofTrace.Reset(%tr)
+  %zero: u32 = const 0
+  %none: {u32 | ule(self, @sat.MaxSmall)} = refine %zero
+  %empty: slice(u32) = call @sat.Solver.small(%sc, %none)
+  %e: bool = call @sat.ProofTrace.AddLemma(%tr, %empty)
+  %forged: bool = call @sat.VerifyRUPProof(%s, %tr, %sc)
+  if %forged { ret 3 }
+  // 2. All four clauses over x1, x2: unsatisfiable, with a proof that the checker accepts.
+  call @sat.Solver.Reset(%s, %two)
+  %u1: bool = call @sat.Solver.AddClause2(%s, %p1, %p2)
+  %u2: bool = call @sat.Solver.AddClause2(%s, %n1, %p2)
+  %u3: bool = call @sat.Solver.AddClause2(%s, %p1, %n2)
+  %u4: bool = call @sat.Solver.AddClause2(%s, %n1, %n2)
+  %r2: u8 = call @sat.Solver.SolveWithProof(%s, %steps, %tr)
+  if (ne %r2, @sat.ResUnsat) { ret 4 }
+  %valid: bool = call @sat.VerifyRUPProof(%s, %tr, %sc)
+  if (not %valid) { ret 5 }
+  ret 0
+}

@@ -1,0 +1,209 @@
+// Tests of package rup with certificates written by hand. A test returns 0 when it passes,
+// and the number of the first failed check otherwise.
+var @rup_test.f: @cnf.Formula
+var @rup_test.c: @rup.Checker
+
+// put writes the 16-bit word w at place pos of cert and returns the place after it.
+func @rup_test.put(%cert: slice(u8), %pos: usize, %w: u32) -> usize effects [State] {
+  store (addr %cert[%pos]), (convert.wrap (bit_and %w, 255))
+  store (addr %cert[(add.wrap %pos, 1)]), (convert.wrap (shr %w, 8))
+  %after: usize = add.wrap %pos, 2
+  ret %after
+}
+
+// check runs the checker on the first size bytes of cert.
+func @rup_test.check(%cert: slice(u8), %size: usize) -> bool effects [State] {
+  %f: ptr(@cnf.Formula) = var_addr @rup_test.f
+  %c: ptr(@rup.Checker) = var_addr @rup_test.c
+  %zero: usize = const 0
+  %part: slice(u8) = slice %cert[%zero, %size, %size]
+  %ok: bool = call @rup.Checker.Check(%c, %f, %part)
+  ret %ok
+}
+
+// all4 makes the formula of all four clauses over x1 and x2. It has no solution, and the
+// certificate (x1), () proves it.
+func @rup_test.all4() effects [State] {
+  %f: ptr(@cnf.Formula) = var_addr @rup_test.f
+  call @cnf.Formula.Reset(%f)
+  %x: u32 = call @cnf.Formula.NewVar(%f)
+  %y: u32 = call @cnf.Formula.NewVar(%f)
+  %px: u32 = call @cnf.Pos(%x)
+  %nx: u32 = call @cnf.Neg(%x)
+  %py: u32 = call @cnf.Pos(%y)
+  %ny: u32 = call @cnf.Neg(%y)
+  call @cnf.Formula.Add2(%f, %px, %py)
+  call @cnf.Formula.Add2(%f, %px, %ny)
+  call @cnf.Formula.Add2(%f, %nx, %py)
+  call @cnf.Formula.Add2(%f, %nx, %ny)
+  ret
+}
+
+// A good certificate: the lemma (x1) and the empty clause.
+func @test.rup.Accepts() -> u8 effects [Alloc, State] {
+  %w0: u32 = const 0
+  %w1: u32 = const 1
+  %w2: u32 = const 2
+  call @rup_test.all4()
+  %size: usize = const 64
+  %cert: slice(u8) = new_slice %size, %size
+  %p0: usize = const 0
+  %p1: usize = call @rup_test.put(%cert, %p0, %w1)
+  %p2: usize = call @rup_test.put(%cert, %p1, %w2)
+  %p3: usize = call @rup_test.put(%cert, %p2, %w0)
+  %ok: bool = call @rup_test.check(%cert, %p3)
+  if (not %ok) { ret 1 }
+  ret 0
+}
+
+// Damaged certificates of the same formula: only the empty clause, an empty certificate, no
+// empty clause at the end, bytes after the empty clause, half a word.
+func @test.rup.RejectsDamage() -> u8 effects [Alloc, State] {
+  %w0: u32 = const 0
+  %w1: u32 = const 1
+  %w2: u32 = const 2
+  call @rup_test.all4()
+  %size: usize = const 64
+  %cert: slice(u8) = new_slice %size, %size
+  %p0: usize = const 0
+  %e1: usize = call @rup_test.put(%cert, %p0, %w0)
+  %onlyEmpty: bool = call @rup_test.check(%cert, %e1)
+  if %onlyEmpty { ret 1 }
+  %nothing: bool = call @rup_test.check(%cert, %p0)
+  if %nothing { ret 2 }
+  %p1: usize = call @rup_test.put(%cert, %p0, %w1)
+  %p2: usize = call @rup_test.put(%cert, %p1, %w2)
+  %noEnd: bool = call @rup_test.check(%cert, %p2)
+  if %noEnd { ret 3 }
+  %p3: usize = call @rup_test.put(%cert, %p2, %w0)
+  %p4: usize = call @rup_test.put(%cert, %p3, %w0)
+  %after: bool = call @rup_test.check(%cert, %p4)
+  if %after { ret 4 }
+  %half: usize = add.wrap %p3, 1
+  %odd: bool = call @rup_test.check(%cert, %half)
+  if %odd { ret 5 }
+  %whole: bool = call @rup_test.check(%cert, %p3)
+  if (not %whole) { ret 6 }
+  ret 0
+}
+
+// Lemmas that are wrong: one that does not follow, a variable outside the formula, variable 0,
+// x and not x in one clause, a length of MaxVars literals.
+func @test.rup.RejectsBadLemmas() -> u8 effects [Alloc, State] {
+  %w0: u32 = const 0
+  %w1: u32 = const 1
+  %w2: u32 = const 2
+  %w3: u32 = const 3
+  %w6: u32 = const 6
+  call @rup_test.all4()
+  %f: ptr(@cnf.Formula) = var_addr @rup_test.f
+  %size: usize = const 64
+  %cert: slice(u8) = new_slice %size, %size
+  %p0: usize = const 0
+  %a1: usize = call @rup_test.put(%cert, %p0, %w1)
+  %a2: usize = call @rup_test.put(%cert, %a1, %w6)
+  %a3: usize = call @rup_test.put(%cert, %a2, %w0)
+  %outside: bool = call @rup_test.check(%cert, %a3)
+  if %outside { ret 1 }
+  %b2: usize = call @rup_test.put(%cert, %a1, %w1)
+  %b3: usize = call @rup_test.put(%cert, %b2, %w0)
+  %zeroVar: bool = call @rup_test.check(%cert, %b3)
+  if %zeroVar { ret 2 }
+  %c1: usize = call @rup_test.put(%cert, %p0, %w2)
+  %c2: usize = call @rup_test.put(%cert, %c1, %w2)
+  %c3: usize = call @rup_test.put(%cert, %c2, %w3)
+  %c4: usize = call @rup_test.put(%cert, %c3, %w0)
+  %both: bool = call @rup_test.check(%cert, %c4)
+  if %both { ret 3 }
+  %d1: usize = call @rup_test.put(%cert, %p0, @cnf.MaxVars)
+  %d2: usize = call @rup_test.put(%cert, %d1, %w0)
+  %long: bool = call @rup_test.check(%cert, %d2)
+  if %long { ret 4 }
+  // Without the clause (not x1 or not x2) the lemma (x1) still follows, but the empty clause
+  // does not: x1 and x2 together are a solution.
+  call @cnf.Formula.Reset(%f)
+  %x: u32 = call @cnf.Formula.NewVar(%f)
+  %y: u32 = call @cnf.Formula.NewVar(%f)
+  %px: u32 = call @cnf.Pos(%x)
+  %nx: u32 = call @cnf.Neg(%x)
+  %py: u32 = call @cnf.Pos(%y)
+  %ny: u32 = call @cnf.Neg(%y)
+  call @cnf.Formula.Add2(%f, %px, %py)
+  call @cnf.Formula.Add2(%f, %px, %ny)
+  call @cnf.Formula.Add2(%f, %nx, %py)
+  %e1: usize = call @rup_test.put(%cert, %p0, %w1)
+  %e2: usize = call @rup_test.put(%cert, %e1, %w2)
+  %e3: usize = call @rup_test.put(%cert, %e2, %w0)
+  %solvable: bool = call @rup_test.check(%cert, %e3)
+  if %solvable { ret 5 }
+  // A lemma that does not follow: (not x1) of the same formula.
+  %g1: usize = call @rup_test.put(%cert, %p0, %w1)
+  %g2: usize = call @rup_test.put(%cert, %g1, %w3)
+  %g3: usize = call @rup_test.put(%cert, %g2, %w0)
+  %wrong: bool = call @rup_test.check(%cert, %g3)
+  if %wrong { ret 6 }
+  ret 0
+}
+
+// The formula (x1), (not x1) contradicts itself: the empty clause alone is a certificate. A
+// full formula proves nothing, even with the same clauses.
+func @test.rup.DirectAndFull() -> u8 effects [Alloc, State] {
+  %w0: u32 = const 0
+  %f: ptr(@cnf.Formula) = var_addr @rup_test.f
+  call @cnf.Formula.Reset(%f)
+  %x: u32 = call @cnf.Formula.NewVar(%f)
+  %px: u32 = call @cnf.Pos(%x)
+  %nx: u32 = call @cnf.Neg(%x)
+  call @cnf.Formula.Add1(%f, %px)
+  call @cnf.Formula.Add1(%f, %nx)
+  %size: usize = const 8
+  %cert: slice(u8) = new_slice %size, %size
+  %p0: usize = const 0
+  %p1: usize = call @rup_test.put(%cert, %p0, %w0)
+  %direct: bool = call @rup_test.check(%cert, %p1)
+  if (not %direct) { ret 1 }
+  store (addr %f.Full), true
+  %full: bool = call @rup_test.check(%cert, %p1)
+  if %full { ret 2 }
+  ret 0
+}
+
+// A lemma with a literal that is true without assumptions follows at once: (x1), then
+// (x1 or x2), (x2), (). The clauses: (x1), (x2 or x3), (x2 or not x3), (not x2 or x3),
+// (not x2 or not x3).
+func @test.rup.TrueLiteralFollows() -> u8 effects [Alloc, State] {
+  %w0: u32 = const 0
+  %w1: u32 = const 1
+  %w2: u32 = const 2
+  %f: ptr(@cnf.Formula) = var_addr @rup_test.f
+  call @cnf.Formula.Reset(%f)
+  %x: u32 = call @cnf.Formula.NewVar(%f)
+  %y: u32 = call @cnf.Formula.NewVar(%f)
+  %z: u32 = call @cnf.Formula.NewVar(%f)
+  %px: u32 = call @cnf.Pos(%x)
+  %py: u32 = call @cnf.Pos(%y)
+  %ny: u32 = call @cnf.Neg(%y)
+  %pz: u32 = call @cnf.Pos(%z)
+  %nz: u32 = call @cnf.Neg(%z)
+  call @cnf.Formula.Add1(%f, %px)
+  call @cnf.Formula.Add2(%f, %py, %pz)
+  call @cnf.Formula.Add2(%f, %py, %nz)
+  call @cnf.Formula.Add2(%f, %ny, %pz)
+  call @cnf.Formula.Add2(%f, %ny, %nz)
+  %size: usize = const 64
+  %cert: slice(u8) = new_slice %size, %size
+  %p0: usize = const 0
+  %p1: usize = call @rup_test.put(%cert, %p0, %w2)
+  %p2: usize = call @rup_test.put(%cert, %p1, %px)
+  %p3: usize = call @rup_test.put(%cert, %p2, %py)
+  %p4: usize = call @rup_test.put(%cert, %p3, %w1)
+  %p5: usize = call @rup_test.put(%cert, %p4, %py)
+  %p6: usize = call @rup_test.put(%cert, %p5, %w0)
+  %ok: bool = call @rup_test.check(%cert, %p6)
+  if (not %ok) { ret 1 }
+  // Without the lemma (x2) the empty clause does not follow.
+  %q4: usize = call @rup_test.put(%cert, %p3, %w0)
+  %short: bool = call @rup_test.check(%cert, %q4)
+  if %short { ret 2 }
+  ret 0
+}
