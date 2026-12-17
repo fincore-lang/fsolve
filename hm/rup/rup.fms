@@ -1,0 +1,269 @@
+; Package rup checks certificates of unsatisfiability. It does not use the solver.
+;
+; A certificate is a list of clauses. Each clause must follow from the formula and the earlier
+; clauses by reverse unit propagation: when all its literals are false, unit propagation finds
+; a conflict. The list ends with the empty clause.
+;
+; Bytes: for each clause a 16-bit length and that many 16-bit literals, little endian. The
+; empty clause ends the certificate. Bytes after it are an error.
+;
+; Propagation looks only at clauses with a literal that became false. What follows from the
+; clauses alone stays set between the steps. The negated literals of a step are taken back.
+; Clauses of the formula and of the certificate together.
+(const @rup.MaxClauses u32 (<< 3 16))
+; Literals of all these clauses together.
+(const @rup.MaxLits u32 (<< 1 20))
+; The value of a variable.
+(const @rup.Unset u8 0)
+(const @rup.True u8 1)
+(const @rup.False u8 2)
+; What the literals of one certificate clause say, see assume.
+(const @rup.Bad u8 0)
+(const @rup.Open u8 1)
+(const @rup.Follows u8 2)
+
+; Checker holds the clauses and the values of one check.
+;   start, count, lits: clause i is lits[start[i] .. start[i+1]), i < count <= MaxClauses.
+;   head, next, owner: the places of each literal in lits. head[lit] is the first place + 1,
+;     next[place] the following place + 1, 0 ends the list. owner[place] is the clause.
+;   val: Unset, True or False for each variable 0 .. MaxVars-1.
+;   trail: the true literals in the order in which they were set, top of them.
+;     trail[0 .. done) are propagated. done <= top <= MaxVars.
+;   lemma: the literals of the certificate clause that is checked now.
+(type @rup.Checker (struct [start (array u32 (+ @rup.MaxClauses 1))] [count u32] [lits (array u32 @rup.MaxLits)] [head (array u32 @cnf.LitCodes)] [next (array u32 @rup.MaxLits)] [owner (array u32 @rup.MaxLits)] [val (array u8 @cnf.MaxVars)] [trail (array u32 @cnf.MaxVars)] [top u32] [done u32] [lemma (array u32 @cnf.MaxVars)]))
+; Loaded is the result of load.
+(type @rup.Loaded (struct [ok bool] [over bool]))
+; Look is the state of a search in look. why: 0 while the clause can still be false,
+; otherwise why it is not (1 satisfied, 2 two open literals). unit: the one open literal so
+; far, or 0.
+(type @rup.Look (struct [why u32] [unit u32]))
+
+; value of a literal: Unset, True or False.
+(func @rup.Checker.value {:params [[c (ptr @rup.Checker)] [lit (refine u32 (ult self @cnf.LitCodes))]] :ret u8 :effects [State]}
+  (let v u8 (load (addr c .val [(convert.wrap (shr lit 1))])))
+  (if (eq v @rup.Unset) (do (ret @rup.Unset)))
+  (let positive bool (eq (bit_and lit 1) 0))
+  (if (eq (eq v @rup.True) positive) (do (ret @rup.True)))
+  (ret @rup.False))
+
+; makeTrue sets a literal that has no value. A full trail ignores it.
+(func @rup.Checker.makeTrue {:params [[c (ptr @rup.Checker)] [lit (refine u32 (ult self @cnf.LitCodes))]] :effects [State]}
+  (let top u32 (load (addr c .top)))
+  (if (ule @cnf.MaxVars top) (do (ret)))
+  (let var usize (convert.wrap (shr lit 1)))
+  (if (eq (bit_and lit 1) 0) (do
+    (store (addr c .val [var]) @rup.True)) (do
+    (store (addr c .val [var]) @rup.False)))
+  (store (addr c .trail [(convert.wrap top)]) lit)
+  (store (addr c .top) (add.wrap top 1))
+  (ret))
+
+; undo takes back the values set after the trail had mark literals.
+(func @rup.Checker.undo {:params [[c (ptr @rup.Checker)] [mark u32]] :effects [State]}
+  (let top0 u32 (load (addr c .top)))
+  (loop [[top u32 top0]]
+    (if (ule top mark) (do (break)))
+    (let last u32 (sub.wrap top 1))
+    (let lit u32 (load (addr c .trail [(convert.wrap last)])))
+    (store (addr c .val [(convert.wrap (shr lit 1))]) @rup.Unset)
+    (store (addr c .top) last)
+    (next last))
+  (store (addr c .done) mark)
+  (ret))
+
+; append adds a clause. It returns false when the tables are full.
+(func @rup.Checker.append {:params [[c (ptr @rup.Checker)] [lits (slice u32)]] :ret bool :effects [State]}
+  (let count u32 (load (addr c .count)))
+  (if (ule @rup.MaxClauses count) (do (ret false)))
+  (let at u32 (load (addr c .start [(convert.wrap count)])))
+  (let n usize (field lits 1))
+  (let room usize (convert.wrap (sub.wrap @rup.MaxLits at)))
+  (if (ult room n) (do (ret false)))
+  (let zero usize (const 0))
+  (loop [[i usize zero]]
+    (if (ule n i) (do (break)))
+    (let lit u32 (load (addr lits [i])))
+    (let place u32 (add.wrap at (convert.wrap i)))
+    (let p usize (convert.wrap place))
+    (store (addr c .lits [p]) lit)
+    (store (addr c .owner [p]) count)
+    (let v0 (ptr u32) (addr c .next [p]))
+    (let v1 u32 (load (addr c .head [(convert.wrap lit)])))
+    (store v0 v1)
+    (store (addr c .head [(convert.wrap lit)]) (add.wrap place 1))
+    (next (add.wrap i 1)))
+  (let after u32 (add.wrap count 1))
+  (store (addr c .count) after)
+  (store (addr c .start [(convert.wrap after)]) (add.wrap at (convert.wrap n)))
+  (ret true))
+
+; look returns true when clause i is false. A clause with one open literal makes it true.
+(func @rup.Checker.look {:params [[c (ptr @rup.Checker)] [i (refine u32 (ult self @rup.MaxClauses))]] :ret bool :effects [State]}
+  (let first u32 (load (addr c .start [(convert.wrap i)])))
+  (let end u32 (load (addr c .start [(convert.wrap (add.wrap i 1))])))
+  (let none u32 (const 0))
+  (let satisfied u32 (const 1))
+  (let twoOpen u32 (const 2))
+  (let found @rup.Look (loop [[k u32 first] [unit u32 none]]
+    (if (ule end k) (do
+      (let all @rup.Look (make none unit))
+      (break all)))
+    (let lit u32 (load (addr c .lits [(convert.wrap k)])))
+    (let v u8 (call @rup.Checker.value c lit))
+    (if (eq v @rup.True) (do
+      (let sat @rup.Look (make satisfied unit))
+      (break sat)))
+    (if (and (eq v @rup.Unset) (ne lit unit)) (do
+      (if (ne unit 0) (do
+        (let two @rup.Look (make twoOpen unit))
+        (break two)))
+      (next (add.wrap k 1) lit)))
+    (next (add.wrap k 1) unit)))
+  (if (ne (field found .why) none) (do (ret false)))
+  (let single u32 (field found .unit))
+  (if (eq single 0) (do (ret true)))
+  (call @rup.Checker.makeTrue c single)
+  (ret false))
+
+; conflict runs unit propagation to the end and says whether a clause became false.
+(func @rup.Checker.conflict {:params [[c (ptr @rup.Checker)]] :ret bool :effects [State]}
+  (let zero u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let result bool (loop [[step u32 zero]]
+    (let done u32 (load (addr c .done)))
+    (let v0 bool (ule @cnf.MaxVars step))
+    (let v1 u32 (load (addr c .top)))
+    (if (or v0 (ule v1 done)) (do (break no)))
+    (let v2 u32 (load (addr c .trail [(convert.wrap done)])))
+    (let bad u32 (call @cnf.Not v2))
+    (store (addr c .done) (add.wrap done 1))
+    (let head u32 (load (addr c .head [(convert.wrap bad)])))
+    (let _false bool (loop [[k u32 zero] [at u32 head]]
+      (if (or (ule @rup.MaxLits k) (eq at 0)) (do (break no)))
+      (let place usize (convert.wrap (sub.wrap at 1)))
+      (let v3 u32 (load (addr c .owner [place])))
+      (let hit bool (call @rup.Checker.look c v3))
+      (if hit (do (break yes)))
+      (let v4 u32 (add.wrap k 1))
+      (let v5 u32 (load (addr c .next [place])))
+      (next v4 v5)))
+    (if _false (do (break yes)))
+    (next (add.wrap step 1))))
+  (ret result))
+
+; word is the 16-bit number at place pos of cert, little endian. The caller checks the length.
+(func @rup.word {:params [[cert (slice u8)] [pos usize]] :ret u32 :effects [State]}
+  (let v0 u8 (load (addr cert [pos])))
+  (let low u32 (convert.wrap v0))
+  (let v1 u8 (load (addr cert [(add.wrap pos 1)])))
+  (let high u32 (convert.wrap v1))
+  (let w u32 (bit_or low (shl high 8)))
+  (ret w))
+
+; assume reads the n literals of a certificate clause at place pos into lemma and makes each
+; open one false. It returns Bad when a literal is outside the formula or the clause has x and
+; not x (a solver never needs such a clause), Follows when a literal is already true, and Open
+; otherwise. The caller checks that the 2*n bytes are there.
+(func @rup.Checker.assume {:params [[c (ptr @rup.Checker)] [f (ptr @cnf.Formula)] [cert (slice u8)] [pos usize] [n (refine u32 (ult self @cnf.MaxVars))]] :ret u8 :effects [State]}
+  (let vars u32 (load (addr f .NumVars)))
+  (let zero u32 (const 0))
+  (let open u8 (const 1))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (let result u8 (loop [[k u32 zero] [seen u8 open]]
+    (if (ule n k) (do (break seen)))
+    (let lit u32 (call @rup.word cert (add.wrap pos (convert.wrap (shl k 1)))))
+    (let var u32 (shr lit 1))
+    (if (or (eq var 0) (ult vars var)) (do (break @rup.Bad)))
+    (store (addr c .lemma [(convert.wrap k)]) lit)
+    (let neg u32 (call @cnf.Not lit))
+    (let twice bool (loop [[j u32 zero]]
+      (if (ule k j) (do (break no)))
+      (let v0 u32 (load (addr c .lemma [(convert.wrap j)])))
+      (if (eq v0 neg) (do (break yes)))
+      (next (add.wrap j 1))))
+    (if twice (do (break @rup.Bad)))
+    (let v u8 (call @rup.Checker.value c lit))
+    (if (eq v @rup.True) (do (next (add.wrap k 1) @rup.Follows)))
+    (if (eq v @rup.Unset) (do
+      (call @rup.Checker.makeTrue c neg)))
+    (next (add.wrap k 1) seen)))
+  (ret result))
+
+; load puts the clauses of f into the checker and says whether they contradict each other
+; without any assumption. ok is false when the tables are full.
+(func @rup.Checker.load {:params [[c (ptr @rup.Checker)] [f (ptr @cnf.Formula)]] :ret @rup.Loaded :effects [State]}
+  (store (addr c .count) 0)
+  (store (addr c .start [0]) 0)
+  (store (addr c .top) 0)
+  (store (addr c .done) 0)
+  (let vars u32 (load (addr f .NumVars)))
+  (let zero u32 (const 0))
+  (let yes bool (const true))
+  (let no bool (const false))
+  (loop [[v u32 zero]]
+    (if (or (ult vars v) (ule @cnf.MaxVars v)) (do (break)))
+    (store (addr c .val [(convert.wrap v)]) @rup.Unset)
+    (store (addr c .head [(convert.wrap (shl v 1))]) 0)
+    (store (addr c .head [(convert.wrap (bit_or (shl v 1) 1))]) 0)
+    (next (add.wrap v 1)))
+  (let clauses u32 (load (addr f .ClauseCount)))
+  (let fits bool (loop [[i u32 zero]]
+    (if (ule clauses i) (do (break yes)))
+    (let lits (slice u32) (call @cnf.Formula.Clause f i))
+    (let added bool (call @rup.Checker.append c lits))
+    (if (not added) (do (break no)))
+    (next (add.wrap i 1))))
+  (if (not fits) (do (ret (make false false))))
+  (let count u32 (load (addr c .count)))
+  (let over bool (loop [[j u32 zero]]
+    (if (ule count j) (do (break no)))
+    (let _false bool (call @rup.Checker.look c j))
+    (if _false (do (break yes)))
+    (next (add.wrap j 1))))
+  (if over (do (ret (make true true))))
+  (let later bool (call @rup.Checker.conflict c))
+  (ret (make true later)))
+
+; Check returns true only if cert proves that f has no solution.
+(func @rup.Checker.Check {:params [[c (ptr @rup.Checker)] [f (ptr @cnf.Formula)] [cert (slice u8)]] :ret bool :effects [State]}
+  (let v0 bool (load (addr f .Full)))
+  (if v0 (do (ret false)))
+  (let loaded @rup.Loaded (call @rup.Checker.load c f))
+  (if (not (field loaded .ok)) (do (ret false)))
+  (let size usize (field cert 1))
+  (let zero usize (const 0))
+  (let no bool (const false))
+  (let over0 bool (field loaded .over))
+  (let answer bool (loop [[step usize zero] [pos usize zero] [over bool over0]]
+    (if (ult size step) (do (break no)))
+    (if (ult size (add.wrap pos 2)) (do (break no)))
+    (let n u32 (call @rup.word cert pos))
+    (let body usize (add.wrap pos 2))
+    (if (ule @cnf.MaxVars n) (do (break no)))
+    (let end usize (add.wrap body (convert.wrap (shl n 1))))
+    (if (ult size end) (do (break no)))
+    (let mark u32 (load (addr c .top)))
+    (let seen u8 (call @rup.Checker.assume c f cert body n))
+    (if (eq seen @rup.Bad) (do (break no)))
+    (let follows bool (if (or over (eq seen @rup.Follows)) (do
+      (let given bool (const true))
+      (yield given)) (do
+      (let hit bool (call @rup.Checker.conflict c))
+      (yield hit))))
+    (if (not follows) (do (break no)))
+    (if (eq n 0) (do (break (eq end size))))
+    (call @rup.Checker.undo c mark)
+    (if over (do (next (add.wrap step 1) end over)))
+    (let length usize (convert.wrap n))
+    (let lemma (slice u32) (slice (addr c .lemma) zero length length))
+    (let added bool (call @rup.Checker.append c lemma))
+    (if (not added) (do (break no)))
+    (let v1 u32 (load (addr c .count)))
+    (let last u32 (sub.wrap v1 1))
+    (let _false bool (call @rup.Checker.look c last))
+    (if _false (do (next (add.wrap step 1) end _false)))
+    (let later bool (call @rup.Checker.conflict c))
+    (next (add.wrap step 1) end later)))
+  (ret answer))
